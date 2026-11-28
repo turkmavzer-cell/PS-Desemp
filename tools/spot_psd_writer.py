@@ -82,7 +82,7 @@ def _build_multichannel_resources(channels: List[Dict[str, Any]], dpi: int = 508
         r = max(0, min(255, int(rgb[0])))
         g = max(0, min(255, int(rgb[1])))
         b = max(0, min(255, int(rgb[2])))
-        sol = max(0, min(100, int(ch.get("solidity", 16))))
+        sol = max(0, min(100, int(ch.get("solidity", 85))))
         # kind = 2 (Spot color channel)
         r1077_parts.append(struct.pack(">HHHHHHB", 0, r * 257, g * 257, b * 257, 0, sol, 2))
 
@@ -123,7 +123,7 @@ def write_multichannel_spot_psd(
       - name: str (ornegin 'fon', 'Kirmizi_Tram', 'Siyah')
       - mask: np.ndarray (H x W; bool/uint8/float, True veya 255 = murekkep)
       - rgb: Tuple[int, int, int]
-      - solidity: int (0..100; fon/kumas icin 100, ust spot/tram icin 16)
+      - solidity: int (0..100; fon/kumas icin 100, ust spot/tram icin varsayilan 85)
     """
     ch_list = list(channels)
     if not ch_list:

@@ -576,7 +576,7 @@ def detect_and_assign_families_dynamic(rgb_sm, lab_s, fig_s, num_top_colors=None
 def compute_flat_stroke_gradient_maps(rgb_full, fig_full):
     """
     v3 Karma Piksel Turu Haritasi (Tam Cozunurluk, Olcek-Bagimsiz Gradyan + Anti-Aliasing Korumali):
-      - stroke_mask: Siyah kontur ve duz siyah bloklar (L < 26.0, C < 14.0 + 1px koyu AA kenari) -> %100 kati Siyah (tramsiz).
+      - stroke_mask: Siyah kontur ve duz siyah bloklar (L < 13.0, C < 12.0 + 1px koyu AA kenari) -> %100 kati Siyah (tramsiz).
       - flat_mask: Duz boyali alanlar ve iki duz renk arasi 1-4 px sert kenar gecisleri -> %100 kati LAP (tramsiz).
       - grad_mask: En az ~12+ px boyunca surekli renk degisimi gosteren gercek degrade ve yumusak golge
         bolgeleri -> surekli karisim + %85 alt bindirme + 45/55 LPI AM tram.
@@ -592,10 +592,11 @@ def compute_flat_stroke_gradient_maps(rgb_full, fig_full):
     C_f = np.hypot(a_f, b_f)
 
     # 1) Siyah Kontur & Duz Siyah Bloklar (+ 1px koyu anti-aliasing kenari)
-    stroke_core = fig_full & (L_f < 26.0) & (C_f < 14.0)
+    # Koyu antrasit / isik sacagi tonlarini (L ~ 17..25) katı siyaha yutmamak icin esik L < 13.0 tutulur.
+    stroke_core = fig_full & (L_f < 13.0) & (C_f < 12.0)
     if stroke_core.any():
         stroke_dil = cv2.dilate(stroke_core.astype(np.uint8), L.disk(1)) > 0
-        stroke_mask = stroke_core | (fig_full & stroke_dil & (L_f < 40.0) & (C_f < 20.0))
+        stroke_mask = stroke_core | (fig_full & stroke_dil & (L_f < 22.0) & (C_f < 16.0))
     else:
         stroke_mask = stroke_core
 
@@ -1137,10 +1138,10 @@ def _rgb_chunk_to_lab_f32(rgb_f32):
     ).astype(np.float32)
 
 
-def build_highlight_white_channel(rgb_full, fig_full, screen_params, min_dot=0.03, max_dot=1.0, min_px=2):
+def build_highlight_white_channel(rgb_full, fig_full, screen_params, min_dot=0.03, max_dot=1.0, min_px=2, solidity=85):
     """
     Koyu tisortte saf beyaz parlamalar (goz isigi, beyaz biyik, acik detaylar) icin
-    0 px choke ve Solidity=16% Ust Beyaz (Highlight White) kanali uretir.
+    0 px choke ve Ust Beyaz (Highlight White) kanali uretir.
     """
     lab_full = L.rgb_to_lab_cv(rgb_full)
     L_f = lab_full[..., 0]
@@ -1161,7 +1162,7 @@ def build_highlight_white_channel(rgb_full, fig_full, screen_params, min_dot=0.0
         "ad": "Beyaz_ust",
         "rgb": [255, 255, 255],
         "rol": "ust_beyaz",
-        "solidity": 16,
+        "solidity": max(0, min(100, int(solidity))),
         "aile": -11,
         "is_lap": False,
         "ink_1bit": m_w,
@@ -1297,6 +1298,7 @@ def build_cmyk_mode_channels(
     koyu_raw = []
     acik_raw = []
 
+    eff_solidity = max(0, min(100, int(getattr(args, "spot_solidity", 85))))
     if need_koyu:
         fon_mask = L.build_underbase_mask(fig_full, choke_px=args.choke, thin_choke_px=1, min_px=args.min_px)
         koyu_raw.append({
@@ -1304,19 +1306,19 @@ def build_cmyk_mode_channels(
             "aile": -10, "is_lap": True, "ink_1bit": fon_mask, "cont_full": None,
         })
         if args.ust_beyaz or has_ust_beyaz_item:
-            ub = build_highlight_white_channel(rgb_full, fig_full, scr_base, min_dot=eff_min_dot, max_dot=eff_max_dot, min_px=args.min_px)
+            ub = build_highlight_white_channel(rgb_full, fig_full, scr_base, min_dot=eff_min_dot, max_dot=eff_max_dot, min_px=args.min_px, solidity=eff_solidity)
             if ub is not None:
                 koyu_raw.append(ub)
 
     for sp in spot_channels_data:
         if need_koyu:
             koyu_raw.append({
-                "ad": uniq_k(sp["ad"]), "rgb": sp["rgb"], "rol": sp["rol"], "solidity": 16,
+                "ad": uniq_k(sp["ad"]), "rgb": sp["rgb"], "rol": sp["rol"], "solidity": eff_solidity,
                 "aile": -5, "is_lap": False, "ink_1bit": sp["ink_1bit"], "cont_full": sp["cont_full"],
             })
         if need_acik:
             acik_raw.append({
-                "ad": uniq_a(sp["ad"]), "rgb": sp["rgb"], "rol": sp["rol"], "solidity": 16,
+                "ad": uniq_a(sp["ad"]), "rgb": sp["rgb"], "rol": sp["rol"], "solidity": eff_solidity,
                 "aile": -5, "is_lap": False, "ink_1bit": sp["ink_1bit"], "cont_full": sp["cont_full"],
             })
 
@@ -1338,12 +1340,12 @@ def build_cmyk_mode_channels(
             continue
         if need_koyu:
             koyu_raw.append({
-                "ad": uniq_k(cname), "rgb": crgb, "rol": ch_rol, "solidity": 16,
+                "ad": uniq_k(cname), "rgb": crgb, "rol": ch_rol, "solidity": eff_solidity,
                 "aile": -20 - ch_idx, "is_lap": False, "ink_1bit": m_1bit, "cont_full": c_full, "blend": blend_kind,
             })
         if need_acik:
             acik_raw.append({
-                "ad": uniq_a(cname), "rgb": crgb, "rol": ch_rol, "solidity": 16,
+                "ad": uniq_a(cname), "rgb": crgb, "rol": ch_rol, "solidity": eff_solidity,
                 "aile": -20 - ch_idx, "is_lap": False, "ink_1bit": m_1bit, "cont_full": c_full, "blend": blend_kind,
             })
 
@@ -1511,6 +1513,11 @@ def build_custom_spot_mode_channels(
 
             if ink_colors[k_idx]["rol"] == "lap":
                 d_chunk = np.where(fl_chunk & (d_chunk >= 0.72), 1.0, d_chunk)
+            elif k_idx in siyah_idxs:
+                # Siyah kanalinda yalnizca gercek siyahlari (>= 0.93 veya st_chunk) %100 yap;
+                # koyu antrasit/isik sacagi tonlari (~0.75..0.88) tramli kalip ayrissin.
+                solid_hit = (d_chunk >= 0.93)
+                d_chunk = np.where(solid_hit, 1.0, np.minimum(d_chunk, max_ink_arr[k_idx]))
             else:
                 # Duz bolgede (>=0.86) ve cok koyu alanlarda (>=0.93) kati %100 bas, ara tonlari canli tut
                 solid_hit = (fl_chunk & (d_chunk >= 0.86)) | (d_chunk >= 0.93)
@@ -1530,6 +1537,7 @@ def build_custom_spot_mode_channels(
     koyu_raw = []
     acik_raw = []
 
+    eff_solidity = max(0, min(100, int(getattr(args, "spot_solidity", 85))))
     if need_koyu:
         fon_mask = L.build_underbase_mask(fig_full, choke_px=args.choke, thin_choke_px=1, min_px=args.min_px)
         koyu_raw.append({
@@ -1537,7 +1545,7 @@ def build_custom_spot_mode_channels(
             "aile": -10, "is_lap": True, "ink_1bit": fon_mask, "cont_full": None,
         })
         if want_ust_beyaz:
-            ub = build_highlight_white_channel(rgb_full, fig_full, scr, min_dot=eff_min_dot, max_dot=eff_max_dot, min_px=args.min_px)
+            ub = build_highlight_white_channel(rgb_full, fig_full, scr, min_dot=eff_min_dot, max_dot=eff_max_dot, min_px=args.min_px, solidity=eff_solidity)
             if ub is not None:
                 koyu_raw.append(ub)
 
@@ -1559,12 +1567,12 @@ def build_custom_spot_mode_channels(
         rol_val = "siyah" if sp["rol"] == "siyah" else ("lap" if sp["rol"] == "lap" else "tram")
         if need_koyu:
             koyu_raw.append({
-                "ad": uniq_k(sp["ad"]), "rgb": list(sp["rgb"]), "rol": rol_val, "solidity": 16,
+                "ad": uniq_k(sp["ad"]), "rgb": list(sp["rgb"]), "rol": rol_val, "solidity": eff_solidity,
                 "aile": idx, "is_lap": False, "ink_1bit": m_1bit, "cont_full": c_full,
             })
         if need_acik:
             acik_raw.append({
-                "ad": uniq_a(sp["ad"]), "rgb": list(sp["rgb"]), "rol": rol_val, "solidity": 16,
+                "ad": uniq_a(sp["ad"]), "rgb": list(sp["rgb"]), "rol": rol_val, "solidity": eff_solidity,
                 "aile": idx, "is_lap": False, "ink_1bit": m_1bit, "cont_full": c_full,
             })
 
@@ -1852,6 +1860,7 @@ def main():
     ap.add_argument("--cmyk-aci-modu", choices=["rozet", "tek_aci"], default="rozet", help="CMYK tram aci modu (rozet veya tek_aci dot-on-dot)")
     ap.add_argument("--cmyk-karisim", choices=["temiz_yogunluk", "klasik_overprint"], default="temiz_yogunluk", help="CMYK renk elde etme yontemi (temiz_yogunluk = min. bindirme / tam GCR)")
     ap.add_argument("--ust-beyaz", action="store_true", default=False, help="Koyu kumasta saf beyaz alanlar icin Ust Beyaz (Highlight White) kanali ekle")
+    ap.add_argument("--spot-solidity", type=int, default=85, help="PSD ust spot kanallari icin ekran onizleme Solidity yuzdesi (0..100, varsayilan: 85)")
     ap.add_argument("--maske", default=None, help="Istege bagli harici figur maskesi PNG")
     ap.add_argument("--tek-dosya", dest="tek_dosya", action="store_true", default=True, help="Diskte klasor kalabaligi olmadan tek dosya uret (varsayilan)")
     ap.add_argument("--tam-paket", dest="tek_dosya", action="store_false", help="Eski coklu klasor + 1-bit film + onizleme + JSON paketini uret")
@@ -1869,6 +1878,7 @@ def main():
     mesh_prof = L.MESH_PROFILES.get(args.ipek, {}) if args.ipek != "ozel" else {}
     eff_min_dot = float(args.min_dot) if args.min_dot is not None else float(mesh_prof.get("min_dot", 0.03))
     eff_max_dot = float(args.max_dot) if args.max_dot is not None else float(mesh_prof.get("max_dot", 1.0))
+    eff_solidity = max(0, min(100, int(getattr(args, "spot_solidity", 85))))
     args.min_dot = eff_min_dot
 
     if abs(args.aci % 90.0) < 1.0:
@@ -2047,7 +2057,7 @@ def main():
             if need_koyu:
                 entry_k = {
                     "ad": ch_name, "rgb": list(t_info["rgb"]), "rol": base_rol,
-                    "solidity": 16, "aile": aile_id, "is_lap": False, "ink_1bit": m_k, "cont_full": c_k,
+                    "solidity": eff_solidity, "aile": aile_id, "is_lap": False, "ink_1bit": m_k, "cont_full": c_k,
                 }
                 if is_base_tier:
                     light_or_single_k.append(entry_k)
@@ -2061,31 +2071,35 @@ def main():
             if need_acik:
                 entry_a = {
                     "ad": ch_name, "rgb": list(t_info["rgb"]), "rol": base_rol if base_rol == "lap" else "tram",
-                    "solidity": 16, "aile": aile_id, "is_lap": False, "ink_1bit": m_a, "cont_full": c_a,
+                    "solidity": eff_solidity, "aile": aile_id, "is_lap": False, "ink_1bit": m_a, "cont_full": c_a,
                 }
                 if is_base_tier:
                     light_or_single_a.append(entry_a)
                 else:
                     dark_dual_a.append(entry_a)
 
-        # Siyah Kanali: stroke_mask -> %100 kati (1.0, TRAMSIZ); grad_mask -> yumusak golge (tramli); flat_mask -> 0.0
+        # Siyah Kanali: stroke_mask -> %100 kati (1.0, TRAMSIZ); grad_mask + koyu notr duz alanlar (antrasit vb.) -> tramli
+        C_full_s = cv2.resize(C_s, (W, H), interpolation=cv2.INTER_LINEAR)
+        dark_neutral_flat = flat_mask & (~stroke_mask) & (lab_full_L < 42.0) & (C_full_s < 12.0)
+        siyah_active = grad_mask | dark_neutral_flat
+        siyah_scale = args.max_ink_siyah * (1.0 - 0.5 * args.baski_aciklama)
         if args.siyah_mod == "cmyk":
             k_cmyk = extract_cmyk_k_density(rgb_full)
-            siyah_scale = args.max_ink_siyah * (1.0 - 0.5 * args.baski_aciklama)
             d_siyah_grad = np.where(
-                grad_mask,
+                siyah_active,
                 np.clip((k_cmyk - 0.035) / 0.965, 0.0, 1.0) * siyah_scale,
                 0.0,
             ).astype(np.float32)
         else:
-            C_full_s = cv2.resize(C_s, (W, H), interpolation=cv2.INTER_LINEAR)
             L_start_k = np.where(C_full_s < 8.0, 50.0, 42.0).astype(np.float32)
-            siyah_scale = args.max_ink_siyah * (1.0 - 0.5 * args.baski_aciklama)
             d_siyah_grad = np.where(
-                grad_mask,
+                siyah_active,
                 np.clip((L_start_k - lab_full_L) / (L_start_k - 10.0), 0.0, 1.0) * siyah_scale,
                 0.0,
             ).astype(np.float32)
+
+        if dark_neutral_flat.any():
+            d_siyah_grad = np.where(dark_neutral_flat, np.minimum(d_siyah_grad, 0.85), d_siyah_grad).astype(np.float32)
 
         d_siyah_grad[d_siyah_grad < eff_min_dot] = 0.0
         d_siyah_full_k = np.where(stroke_mask, 1.0, d_siyah_grad).astype(np.float32)
@@ -2101,7 +2115,7 @@ def main():
             fon_mask |= (eroded_fig & flat_mask & (lab_full_L >= 84.0))
             ust_b_list = []
             if args.ust_beyaz:
-                ub = build_highlight_white_channel(rgb_full, fig_full, screen_params, min_dot=eff_min_dot, max_dot=eff_max_dot, min_px=args.min_px)
+                ub = build_highlight_white_channel(rgb_full, fig_full, screen_params, min_dot=eff_min_dot, max_dot=eff_max_dot, min_px=args.min_px, solidity=eff_solidity)
                 if ub is not None:
                     ust_b_list.append(ub)
             koyu_raw = (
@@ -2109,14 +2123,14 @@ def main():
                 + ust_b_list
                 + light_or_single_k
                 + dark_dual_k
-                + [{"ad": "Siyah_tram", "rgb": [0, 0, 0], "rol": "tram", "solidity": 16, "aile": -1, "is_lap": False, "ink_1bit": m_bk_k, "cont_full": c_bk_k}]
+                + [{"ad": "Siyah_tram", "rgb": [0, 0, 0], "rol": "tram", "solidity": eff_solidity, "aile": -1, "is_lap": False, "ink_1bit": m_bk_k, "cont_full": c_bk_k}]
             )
         if need_acik:
             c_bk_a, m_bk_a = screen_channel(d_siyah_full_a)
             acik_raw = (
                 light_or_single_a
                 + dark_dual_a
-                + [{"ad": "Siyah_tram", "rgb": [0, 0, 0], "rol": "tram", "solidity": 16, "aile": -1, "is_lap": False, "ink_1bit": m_bk_a, "cont_full": c_bk_a}]
+                + [{"ad": "Siyah_tram", "rgb": [0, 0, 0], "rol": "tram", "solidity": eff_solidity, "aile": -1, "is_lap": False, "ink_1bit": m_bk_a, "cont_full": c_bk_a}]
             )
 
     # Kayit Krosu (+) ve 4 Alanli Film Bilgi Etiketi Ekleme
