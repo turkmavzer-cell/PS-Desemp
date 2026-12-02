@@ -26,12 +26,21 @@ import zlib
 import cv2
 import numpy as np
 from PIL import Image, ImageCms, ImageDraw
+Image.MAX_IMAGE_PIXELS = None
 from psd_tools import PSDImage
 from psd_tools.compression.rle import encode as encode_rle
 from psd_tools.constants import Compression
 
-if hasattr(sys.stdout, "reconfigure"):
-    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+for _stream in (sys.stdout, sys.stderr):
+    if _stream is not None and hasattr(_stream, "reconfigure"):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
+def _emit_progress(pct: int, msg: str) -> None:
+    print(f"PROGRESS {max(0, min(100, int(pct)))} {msg}", flush=True)
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:
@@ -1905,12 +1914,14 @@ def main():
         os.makedirs(cont_dir, exist_ok=True)
         os.makedirs(kontrol_dir, exist_ok=True)
 
+    _emit_progress(16, "Görsel yükleniyor ve baskı ölçüsüne hazırlanıyor...")
     im = Image.open(args.girdi)
     if args.genislik_cm > 0:
         target_w = int(round(args.genislik_cm / 2.54 * args.ppi))
         target_h = int(round(im.height * (target_w / float(im.width))))
         im = im.resize((target_w, target_h), Image.LANCZOS)
 
+    _emit_progress(22, "Figür ve zemin maskesi çıkarılıyor...")
     rgb_orig_full, fig_full = build_auto_clean_figure_mask(im, args.maske, zemin_maske=args.zemin_maske)
     H, W = rgb_orig_full.shape[:2]
     rgb_full = apply_baski_aciklama(rgb_orig_full, args.baski_aciklama)
@@ -1924,6 +1935,7 @@ def main():
     rgb_s = cv2.resize(rgb_full, (ws_w, ws_h), interpolation=cv2.INTER_AREA)
     fig_s = cv2.resize(fig_full.astype(np.uint8), (ws_w, ws_h), interpolation=cv2.INTER_NEAREST) > 0
 
+    _emit_progress(30, "Düz alan, kontur ve degrade haritası hesaplanıyor...")
     stroke_mask, flat_mask, grad_mask, lab_full = compute_flat_stroke_gradient_maps(rgb_full, fig_full)
     lab_full_L = lab_full[..., 0].copy()
     if ws > 1:
@@ -1942,18 +1954,22 @@ def main():
         del lab_full
         helper_spots = parse_custom_colors_arg(args.ozel_renkler) if args.ayrim_modu == "cmyk_spot" else []
         print(f"  [CMYK Modu: {args.ayrim_modu}] karisim={args.cmyk_karisim} aci_modu={args.cmyk_aci_modu} yardimci_sayisi={len(helper_spots)}")
+        _emit_progress(40, "CMYK / yardımcı spot kanalları tramlanıyor...")
         koyu_raw, acik_raw = build_cmyk_mode_channels(
             rgb_full, fig_full, flat_mask, args, eff_min_dot, eff_max_dot, need_koyu, need_acik,
             helper_spots=helper_spots, stroke_mask=stroke_mask,
         )
+        _emit_progress(70, "CMYK kanalları tamamlandı.")
     elif args.ayrim_modu == "ozel_renk":
         del lab_full
         custom_colors = parse_custom_colors_arg(args.ozel_renkler)
         print(f"  [Ozel Secilen Renkler Modu] renk_sayisi={len(custom_colors)}: " + ", ".join(f"{c['ad']}({c['hex']}:{c['rol']})" for c in custom_colors))
+        _emit_progress(40, "Seçili spot renk kanalları tramlanıyor...")
         koyu_raw, acik_raw = build_custom_spot_mode_channels(
             rgb_full, fig_full, stroke_mask, flat_mask, custom_colors, args, eff_min_dot, eff_max_dot,
             need_koyu, need_acik, rgb_orig_full=rgb_orig_full,
         )
+        _emit_progress(70, "Spot kanallar tamamlandı.")
     else:
         rgb_sm = cv2.bilateralFilter(rgb_s, 5, 10, 3)
         lab_s = L.rgb_to_lab_cv(rgb_sm)
@@ -2001,10 +2017,12 @@ def main():
             )
 
         # 1) Duz Boyali Alanlar (flat_mask): Tam cozunurlukte en yakin spot tona %100 kati (1.0) LAP
+        _emit_progress(38, "Düz alan spot tonları atanıyor...")
         flat_d_list = assign_flat_tones_chunked(lab_full, flat_mask, all_tones)
         del lab_full
 
         # 2) Degrade / Yumusak Golge Alanlari (grad_mask): Surekli Lab projeksiyon + %85 alt bindirme
+        _emit_progress(44, "Degrade geçiş ağırlıkları hesaplanıyor...")
         grad_w_s = solve_gradient_weights(lab_s, grad_s, all_tones, degrade_bindirme=args.degrade_bindirme, flat_s=flat_s)
 
         light_or_single_k = []
@@ -2022,6 +2040,10 @@ def main():
         for ti, t_info in enumerate(all_tones):
             aile_id = t_info["aile_id"]
             ch_name = unique_ch_name(t_info["name"])
+            _emit_progress(
+                48 + int(20 * ti / max(1, len(all_tones))),
+                f"Kanal tramlanıyor ({ti + 1}/{len(all_tones)}): {ch_name}...",
+            )
             is_base_tier = t_info["tier"] in ("light", "single", "flat_extra")
             flat_px = int((flat_d_list[ti] >= 0.96).sum())
 
@@ -2079,6 +2101,7 @@ def main():
                     dark_dual_a.append(entry_a)
 
         # Siyah Kanali: stroke_mask -> %100 kati (1.0, TRAMSIZ); grad_mask + koyu notr duz alanlar (antrasit vb.) -> tramli
+        _emit_progress(70, "Siyah ve beyaz fon kanalları hazırlanıyor...")
         C_full_s = cv2.resize(C_s, (W, H), interpolation=cv2.INTER_LINEAR)
         dark_neutral_flat = flat_mask & (~stroke_mask) & (lab_full_L < 42.0) & (C_full_s < 12.0)
         siyah_active = grad_mask | dark_neutral_flat
@@ -2154,6 +2177,7 @@ def main():
                     ch["cont_full"] = c_pad
         return ch_list
 
+    _emit_progress(76, "Kayıt krosu ve film etiketleri ekleniyor...")
     koyu_list = apply_stamping_to_set(koyu_raw)
     acik_list = apply_stamping_to_set(acik_raw)
 
@@ -2167,6 +2191,7 @@ def main():
 
     layer_acik_rgb = None
     if acik_list:
+        _emit_progress(82, "Tişört önizleme katmanları oluşturuluyor...")
         layer_acik_rgb = render_full_overprint_layer(
             acik_list, (255, 255, 255),
             set_label_txt="Acik Tisort Seti", art_h=H, ppi=args.ppi,
@@ -2175,6 +2200,7 @@ def main():
 
     layer_koyu_rgb = None
     if koyu_list:
+        _emit_progress(86, "Tişört önizleme katmanları oluşturuluyor...")
         layer_koyu_rgb = render_full_overprint_layer(
             koyu_list, (30, 30, 30),
             set_label_txt="Koyu Tisort Seti", art_h=H, ppi=args.ppi,
@@ -2212,6 +2238,7 @@ def main():
                 })
 
         composite_rgb = layer_koyu_rgb if (args.kumas in ("koyu", "ikisi") and layer_koyu_rgb is not None) else layer_acik_rgb
+        _emit_progress(90, f"Çıktı dosyası ({args.format.upper()}) yazılıyor...")
         if args.format == "tif":
             write_spot_tiff(out_single_path, composite_rgb, master_spots, ppi=args.ppi)
         else:
@@ -2220,6 +2247,7 @@ def main():
         for name_lo, m_lo_k, name_hi, m_hi_k in dual_pairs_for_dod:
             ov_d = (m_lo_k & m_hi_k).sum() / max(m_lo_k.sum(), 1) * 100.0
             print(f"  [dot-on-dot] {name_lo} -> {name_hi} faz eslesmesi: %{ov_d:.2f}")
+        _emit_progress(95, "Emprime dosyası kaydedildi.")
         print(f"[TAMAM] Tek dosya hazir ({len(master_layers)} katman, {len(master_spots)} spot kanal): {out_single_path}")
         return
 
