@@ -1319,6 +1319,7 @@ def separate_layers(
     yerel_ai: bool = True,
     ozel_etiketler: str = "",
     ai_backend: str = "auto",
+    renk_sayisi: int = 0,
     log_cb: Optional[Callable[[str], None]] = None,
 ) -> Dict[str, Any]:
     """Tek giris noktasi: gorseli acar, secili moda gore katmanlara ayirir ve export eder."""
@@ -1329,58 +1330,74 @@ def separate_layers(
         dpi = _extract_dpi(im)
         im_rgba = np.array(im.convert("RGBA"))
 
-    fg_mask, bg_rgb, _ = detect_background_mask(im_rgba, zemin_mod=zemin_mod, bg_tol=bg_tol)
     norm_mode = (mode or "renk").lower().strip()
 
     if log_cb:
         log_cb(f"Katman motoru basladi (mod={norm_mode}, maks={max_layers}, zemin={zemin_mod})")
 
-    if norm_mode == "renk":
-        layers, err = separate_by_color_family(
-            im_rgba,
-            fg_mask,
-            bg_rgb,
-            max_layers=max_layers,
-            ic_detay_kapsa=ic_detay_kapsa,
-            kapsama_orani=kapsama_orani,
-            include_background_layer=(zemin_mod != "ayirma"),
-        )
-    elif norm_mode == "obje":
-        layers, err, _ = separate_by_objects(
-            im_rgba,
-            fg_mask,
-            bg_rgb,
-            max_layers=max_layers,
-            vision_kesif=vision_kesif,
-            api_key=api_key,
-            yazi_ayir=yazi_ayir,
-            alt_doldur=alt_doldur,
-            custom_objects=custom_objects,
-            yerel_ai=yerel_ai,
-            ozel_etiketler=ozel_etiketler,
-            ai_backend=ai_backend,
-            log_cb=log_cb,
-        )
-    elif norm_mode == "hibrit":
-        layers, err, _ = separate_hybrid(
-            im_rgba,
-            fg_mask,
-            bg_rgb,
-            max_layers=max_layers,
-            ic_detay_kapsa=ic_detay_kapsa,
-            kapsama_orani=kapsama_orani,
-            vision_kesif=vision_kesif,
-            api_key=api_key,
-            yazi_ayir=yazi_ayir,
-            alt_doldur=alt_doldur,
-            custom_objects=custom_objects,
-            yerel_ai=yerel_ai,
-            ozel_etiketler=ozel_etiketler,
-            ai_backend=ai_backend,
-            log_cb=log_cb,
-        )
+    if norm_mode in ("zeminden_ayir", "renk_ayir_soft"):
+        _this_dir = os.path.dirname(os.path.abspath(__file__))
+        if _this_dir not in sys.path:
+            sys.path.insert(0, _this_dir)
+        from sade_katman_motor import separate_background_clean, separate_colors_soft
+
+        if norm_mode == "zeminden_ayir":
+            sade_layers, err = separate_background_clean(im_rgba, log_cb=log_cb)
+        else:
+            sade_layers, err = separate_colors_soft(im_rgba, max_colors=renk_sayisi, log_cb=log_cb)
+        layers = [
+            LayerOutput(name=ly.name, rgba=ly.rgba, kind=ly.kind, visible=ly.visible)
+            for ly in sade_layers
+        ]
     else:
-        raise ValueError(f"Gecersiz katman ayirma modu: {mode}")
+        fg_mask, bg_rgb, _ = detect_background_mask(im_rgba, zemin_mod=zemin_mod, bg_tol=bg_tol)
+
+        if norm_mode == "renk":
+            layers, err = separate_by_color_family(
+                im_rgba,
+                fg_mask,
+                bg_rgb,
+                max_layers=max_layers,
+                ic_detay_kapsa=ic_detay_kapsa,
+                kapsama_orani=kapsama_orani,
+                include_background_layer=(zemin_mod != "ayirma"),
+            )
+        elif norm_mode == "obje":
+            layers, err, _ = separate_by_objects(
+                im_rgba,
+                fg_mask,
+                bg_rgb,
+                max_layers=max_layers,
+                vision_kesif=vision_kesif,
+                api_key=api_key,
+                yazi_ayir=yazi_ayir,
+                alt_doldur=alt_doldur,
+                custom_objects=custom_objects,
+                yerel_ai=yerel_ai,
+                ozel_etiketler=ozel_etiketler,
+                ai_backend=ai_backend,
+                log_cb=log_cb,
+            )
+        elif norm_mode == "hibrit":
+            layers, err, _ = separate_hybrid(
+                im_rgba,
+                fg_mask,
+                bg_rgb,
+                max_layers=max_layers,
+                ic_detay_kapsa=ic_detay_kapsa,
+                kapsama_orani=kapsama_orani,
+                vision_kesif=vision_kesif,
+                api_key=api_key,
+                yazi_ayir=yazi_ayir,
+                alt_doldur=alt_doldur,
+                custom_objects=custom_objects,
+                yerel_ai=yerel_ai,
+                ozel_etiketler=ozel_etiketler,
+                ai_backend=ai_backend,
+                log_cb=log_cb,
+            )
+        else:
+            raise ValueError(f"Gecersiz katman ayirma modu: {mode}")
 
     res = export_layers_and_psd(
         im_rgba,
@@ -1400,7 +1417,8 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="MeChi Studio 3-Modlu Layer Ayirma Motoru")
     ap.add_argument("girdi", help="Kaynak gorsel yolu")
     ap.add_argument("cikti_klasoru", help="Cikti klasoru")
-    ap.add_argument("--mod", choices=("renk", "obje", "hibrit"), default="renk")
+    ap.add_argument("--mod", choices=("zeminden_ayir", "renk_ayir_soft", "renk", "obje", "hibrit"), default="zeminden_ayir")
+    ap.add_argument("--renk-sayisi", type=int, default=0)
     ap.add_argument("--maks-katman", type=int, default=10)
     ap.add_argument("--zemin", choices=("otomatik", "seffaf_koru", "ayirma"), default="otomatik")
     ap.add_argument("--bg-tol", type=float, default=18.0)
@@ -1433,6 +1451,7 @@ def main() -> int:
         yerel_ai=(args.yerel_ai == "1"),
         ozel_etiketler=args.ozel_etiketler,
         ai_backend=args.ai_backend,
+        renk_sayisi=args.renk_sayisi,
         log_cb=lambda msg: print(msg, flush=True),
     )
     print(f"MANIFEST:{res['manifest_path']}", flush=True)
