@@ -25,7 +25,10 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
-import requests
+try:
+    import requests
+except ImportError:
+    requests = None  # type: ignore[assignment]
 from PIL import Image
 from psd_tools import PSDImage
 from psd_tools.constants import Compression
