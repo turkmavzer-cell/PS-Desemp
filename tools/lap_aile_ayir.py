@@ -839,10 +839,22 @@ def solve_gradient_weights(lab_s, grad_s, tone_list, degrade_bindirme=0.85, flat
                 w2[opp_mask] = 0.0
                 single_tone_only[opp_mask] = True
 
-        # Tek renk acik zemine/beyaza dogru aciliyorsa ikinci tona karistirma
-        white_fade = (pts[:, 0] > lab1[:, 0] + 8.0) & (d2 > d1 * 2.2) & (pts[:, 0] > 78.0)
+        # Tek renk acik zemine/beyaza dogru aciliyorsa veya parlak metalik yansima ise alt bindirme/karisim yapma
+        pts_L = pts[:, 0]
+        pts_C = np.hypot(pts[:, 1], pts[:, 2])
+        max_L12 = np.maximum(lab1[:, 0], lab2[:, 0])
+        white_fade = (
+            ((pts_L > max_L12 + 4.0) & (pts_L >= 76.0))
+            | ((pts_L > lab1[:, 0] + 8.0) & (d2 > d1 * 2.2) & (pts_L > 78.0))
+            | ((pts_L >= 90.0) & (pts_C <= 12.0))
+        )
         if white_fade.any():
-            w_wf = np.clip((98.0 - pts[white_fade, 0]) / np.maximum(98.0 - lab1[white_fade, 0], 10.0), 0.0, 0.95)
+            light_idx = np.where(lab1[:, 0] >= lab2[:, 0], i1, i2)
+            light_L = max_L12[white_fade]
+            w_wf = np.clip((94.0 - pts_L[white_fade]) / np.maximum(94.0 - light_L, 8.0), 0.0, 0.92)
+            pure_wf = (pts_L[white_fade] >= 92.0) & (pts_C[white_fade] <= 10.0)
+            w_wf = np.where(pure_wf, 0.0, w_wf)
+            i1[white_fade] = light_idx[white_fade]
             w1[white_fade] = w_wf
             w2[white_fade] = 0.0
             single_tone_only[white_fade] = True
@@ -901,13 +913,26 @@ def assign_flat_tones_chunked(lab_full, flat_mask, tone_list, chunk_rows=512):
         if not fm.any():
             continue
         pts = lab_full[y0:y1][fm]
+        pts_L = pts[:, 0]
+        pts_C = np.hypot(pts[:, 1], pts[:, 2])
         dists = np.linalg.norm(pts[:, None, :] - tone_labs[None, :, :], axis=2)
         best = np.argmin(dists, axis=1)
+        tone_L = tone_labs[best, 0]
+
+        # Saf beyaz / parlak yansima korumasi (0.0) ve parlak metalik yuzeyde orantili tram acma
+        pure_w = (pts_L >= 92.0) & (pts_C <= 10.0)
+        hi_fade = (~pure_w) & (pts_L > tone_L + 6.0) & (pts_L >= 76.0)
+        w_pix = np.ones(len(pts), dtype=np.float32)
+        if pure_w.any():
+            w_pix[pure_w] = 0.0
+        if hi_fade.any():
+            w_pix[hi_fade] = np.clip((94.0 - pts_L[hi_fade]) / np.maximum(94.0 - tone_L[hi_fade], 8.0), 0.0, 0.92)
+
         ys_local, xs_local = np.where(fm)
         for ti in range(n_tones):
-            sel = best == ti
+            sel = (best == ti) & (w_pix > 0.0)
             if sel.any():
-                out[ti][y0 + ys_local[sel], xs_local[sel]] = 1.0
+                out[ti][y0 + ys_local[sel], xs_local[sel]] = w_pix[sel]
     return out
 
 
@@ -1149,19 +1174,20 @@ def _rgb_chunk_to_lab_f32(rgb_f32):
 
 def build_highlight_white_channel(rgb_full, fig_full, screen_params, min_dot=0.03, max_dot=1.0, min_px=2, solidity=85):
     """
-    Koyu tisortte saf beyaz parlamalar (goz isigi, beyaz biyik, acik detaylar) icin
+    Koyu tisortte saf beyaz ve parlak metalik/krom yansimalar (goz isigi, metal parlamasi, acik detaylar) icin
     0 px choke ve Ust Beyaz (Highlight White) kanali uretir.
     """
     lab_full = L.rgb_to_lab_cv(rgb_full)
     L_f = lab_full[..., 0]
     C_f = np.hypot(lab_full[..., 1], lab_full[..., 2])
-    # L >= 85 ve dusuk kroma (C <= 8.5) pikselleri ust beyaz yogunlugu
+    # L >= 80 ve dusuk/soguk-notr kroma (C <= 18) parlak yansimalari yakala
+    chroma_w = np.clip((18.0 - C_f) / 10.0, 0.0, 1.0)
     d_w = np.where(
-        fig_full & (C_f <= 8.5) & (L_f >= 84.0),
-        np.clip((L_f - 83.0) / 13.5, 0.0, 1.0),
+        fig_full & (C_f <= 18.0) & (L_f >= 80.0),
+        np.clip((L_f - 79.0) / 14.0, 0.0, 1.0) * chroma_w,
         0.0,
     ).astype(np.float32)
-    d_w = np.where(fig_full & (L_f >= 92.5) & (C_f <= 6.5), 1.0, d_w).astype(np.float32)
+    d_w = np.where(fig_full & (L_f >= 90.0) & (C_f <= 10.0), 1.0, d_w).astype(np.float32)
     c_w, m_w = screen_channel_hybrid(
         d_w, fig_full, screen_params, min_dot=min_dot, min_px=min(2, int(min_px)), max_dot=max_dot
     )
@@ -1171,7 +1197,7 @@ def build_highlight_white_channel(rgb_full, fig_full, screen_params, min_dot=0.0
         "ad": "Beyaz_ust",
         "rgb": [255, 255, 255],
         "rol": "ust_beyaz",
-        "solidity": max(0, min(100, int(solidity))),
+        "solidity": max(90, min(100, int(solidity))),
         "aile": -11,
         "is_lap": False,
         "ink_1bit": m_w,
@@ -1308,6 +1334,7 @@ def build_cmyk_mode_channels(
     acik_raw = []
 
     eff_solidity = max(0, min(100, int(getattr(args, "spot_solidity", 85))))
+    ub_cmyk = None
     if need_koyu:
         fon_mask = L.build_underbase_mask(fig_full, choke_px=args.choke, thin_choke_px=1, min_px=args.min_px)
         koyu_raw.append({
@@ -1315,9 +1342,7 @@ def build_cmyk_mode_channels(
             "aile": -10, "is_lap": True, "ink_1bit": fon_mask, "cont_full": None,
         })
         if args.ust_beyaz or has_ust_beyaz_item:
-            ub = build_highlight_white_channel(rgb_full, fig_full, scr_base, min_dot=eff_min_dot, max_dot=eff_max_dot, min_px=args.min_px, solidity=eff_solidity)
-            if ub is not None:
-                koyu_raw.append(ub)
+            ub_cmyk = build_highlight_white_channel(rgb_full, fig_full, scr_base, min_dot=eff_min_dot, max_dot=eff_max_dot, min_px=args.min_px, solidity=eff_solidity)
 
     for sp in spot_channels_data:
         if need_koyu:
@@ -1357,6 +1382,9 @@ def build_cmyk_mode_channels(
                 "ad": uniq_a(cname), "rgb": crgb, "rol": ch_rol, "solidity": eff_solidity,
                 "aile": -20 - ch_idx, "is_lap": False, "ink_1bit": m_1bit, "cont_full": c_full, "blend": blend_kind,
             })
+
+    if need_koyu and ub_cmyk is not None:
+        koyu_raw.append(ub_cmyk)
 
     return koyu_raw, acik_raw
 
@@ -1496,8 +1524,8 @@ def build_custom_spot_mode_channels(
             best_j[idx_sub] = sub_j
             best_aj[idx_sub] = sub_aj
 
-        # Saf beyaza cok yakin piksellerde (L > 92, C < 6) bos birak (beyaz fondan/kumastan gelir)
-        pure_w = (pts_lab[:, 0] > 92.0) & (pts_C < 6.0)
+        # Saf beyaza cok yakin piksellerde (L > 91, C < 10) bos birak (beyaz fondan/kumastan gelir)
+        pure_w = (pts_lab[:, 0] > 91.0) & (pts_C < 10.0)
         best_a[pure_w] = 0.0
         best_aj[pure_w] = 0.0
 
@@ -1547,6 +1575,7 @@ def build_custom_spot_mode_channels(
     acik_raw = []
 
     eff_solidity = max(0, min(100, int(getattr(args, "spot_solidity", 85))))
+    ub_custom = None
     if need_koyu:
         fon_mask = L.build_underbase_mask(fig_full, choke_px=args.choke, thin_choke_px=1, min_px=args.min_px)
         koyu_raw.append({
@@ -1554,9 +1583,7 @@ def build_custom_spot_mode_channels(
             "aile": -10, "is_lap": True, "ink_1bit": fon_mask, "cont_full": None,
         })
         if want_ust_beyaz:
-            ub = build_highlight_white_channel(rgb_full, fig_full, scr, min_dot=eff_min_dot, max_dot=eff_max_dot, min_px=args.min_px, solidity=eff_solidity)
-            if ub is not None:
-                koyu_raw.append(ub)
+            ub_custom = build_highlight_white_channel(rgb_full, fig_full, scr, min_dot=eff_min_dot, max_dot=eff_max_dot, min_px=args.min_px, solidity=eff_solidity)
 
     # Kullanici secili renklerde aciktan koyuya siralama
     order_idx = sorted(range(M), key=lambda idx: -float(pal_lab[idx, 0]))
@@ -1584,6 +1611,9 @@ def build_custom_spot_mode_channels(
                 "ad": uniq_a(sp["ad"]), "rgb": list(sp["rgb"]), "rol": rol_val, "solidity": eff_solidity,
                 "aile": idx, "is_lap": False, "ink_1bit": m_1bit, "cont_full": c_full,
             })
+
+    if need_koyu and ub_custom is not None:
+        koyu_raw.append(ub_custom)
 
     return koyu_raw, acik_raw
 
@@ -2143,10 +2173,10 @@ def main():
                     ust_b_list.append(ub)
             koyu_raw = (
                 [{"ad": "fon", "rgb": [255, 255, 255], "rol": "fon", "solidity": 100, "aile": -10, "is_lap": True, "ink_1bit": fon_mask, "cont_full": None}]
-                + ust_b_list
                 + light_or_single_k
                 + dark_dual_k
                 + [{"ad": "Siyah_tram", "rgb": [0, 0, 0], "rol": "tram", "solidity": eff_solidity, "aile": -1, "is_lap": False, "ink_1bit": m_bk_k, "cont_full": c_bk_k}]
+                + ust_b_list
             )
         if need_acik:
             c_bk_a, m_bk_a = screen_channel(d_siyah_full_a)
