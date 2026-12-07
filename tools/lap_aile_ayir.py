@@ -312,6 +312,147 @@ def build_auto_clean_figure_mask(im_pil, mask_path=None, zemin_maske="oto"):
     return rgb, fig_clean
 
 
+def _iter_psd_leaf_layers(node):
+    for child in node:
+        if child.is_group():
+            if child.is_visible():
+                yield from _iter_psd_leaf_layers(child)
+        elif child.is_visible() and child.width > 0 and child.height > 0:
+            yield child
+
+
+def extract_layered_psd_info(filepath: str, target_w: int = 0, target_h: int = 0):
+    """Cok katmanli PSD/PSB/TIF dosyasindan kesin figur maskesi ve duz spot katman tonlarini cikarir."""
+    ext = os.path.splitext(filepath)[1].lower()
+    if ext not in (".psd", ".psb", ".tif", ".tiff"):
+        return None
+
+    layer_entries = []
+    comp_pil = None
+
+    if ext in (".psd", ".psb"):
+        try:
+            psd = PSDImage.open(filepath)
+        except Exception:
+            return None
+        leaves = list(_iter_psd_leaf_layers(psd))
+        if len(leaves) < 2:
+            return None
+        src_w, src_h = int(psd.width), int(psd.height)
+        for idx, lyr in enumerate(leaves):
+            try:
+                l_im = lyr.topil()
+            except Exception:
+                continue
+            if l_im is None:
+                continue
+            l_rgba = l_im.convert("RGBA")
+            canvas = Image.new("RGBA", (src_w, src_h), (0, 0, 0, 0))
+            canvas.paste(l_rgba, (int(lyr.left), int(lyr.top)))
+            layer_entries.append((str(lyr.name or f"Katman_{idx + 1}"), canvas))
+        if len(layer_entries) < 2:
+            return None
+        try:
+            comp_pil = psd.composite()
+        except Exception:
+            comp_pil = None
+    else:
+        try:
+            with Image.open(filepath) as im_t:
+                n_frames = getattr(im_t, "n_frames", 1)
+                if n_frames < 2:
+                    return None
+                src_w, src_h = im_t.size
+                for f_idx in range(n_frames):
+                    im_t.seek(f_idx)
+                    layer_entries.append((f"Katman_{f_idx + 1}", im_t.convert("RGBA").copy()))
+        except Exception:
+            return None
+        if len(layer_entries) < 2:
+            return None
+
+    out_w = int(target_w) if target_w and target_w > 0 else src_w
+    out_h = int(target_h) if target_h and target_h > 0 else src_h
+
+    bg_tokens = ("arka_plan", "arka plan", "arkaplan", "background", "zemin", "kumas", "bg")
+    bottom_name, bottom_im = layer_entries[0]
+    bottom_low = bottom_name.lower()
+    bottom_arr = np.array(bottom_im)
+    b_alpha = bottom_arr[..., 3]
+    b_cov = float((b_alpha >= 200).mean())
+    is_bg_bottom = any(tok in bottom_low for tok in bg_tokens)
+    if not is_bg_bottom and b_cov >= 0.95:
+        b_rgb_std = float(bottom_arr[b_alpha >= 200, :3].std())
+        if b_rgb_std < 12.0:
+            is_bg_bottom = True
+
+    design_entries = layer_entries[1:] if is_bg_bottom else layer_entries
+    if not design_entries:
+        return None
+
+    if comp_pil is not None:
+        c_rgba = comp_pil.convert("RGBA")
+        if (out_w, out_h) != c_rgba.size:
+            c_rgba = c_rgba.resize((out_w, out_h), Image.LANCZOS)
+        c_arr = np.array(c_rgba)
+        af = c_arr[..., 3:4].astype(np.float32) / 255.0
+        comp_rgb = np.clip(c_arr[..., :3] * af + 255.0 * (1.0 - af), 0, 255).astype(np.uint8)
+    else:
+        comp_canvas = Image.new("RGBA", (out_w, out_h), (255, 255, 255, 255))
+        for _nm, lim in design_entries:
+            lim_rs = lim.resize((out_w, out_h), Image.LANCZOS) if lim.size != (out_w, out_h) else lim
+            comp_canvas = Image.alpha_composite(comp_canvas, lim_rs)
+        comp_rgb = np.array(comp_canvas.convert("RGB"))
+
+    fig_mask = np.zeros((out_h, out_w), dtype=bool)
+    layer_flat_tones = []
+
+    for idx, (l_name, l_im) in enumerate(design_entries):
+        l_rs = l_im.resize((out_w, out_h), Image.LANCZOS) if l_im.size != (out_w, out_h) else l_im
+        l_arr = np.array(l_rs)
+        l_alpha = l_arr[..., 3]
+        fig_mask |= (l_alpha >= 24)
+
+        solid_m = l_alpha >= 160
+        if int(solid_m.sum()) < 25:
+            continue
+        pts_rgb = l_arr[solid_m, :3]
+        if len(pts_rgb) > 20000:
+            step = max(1, len(pts_rgb) // 20000)
+            pts_sample = pts_rgb[::step]
+        else:
+            pts_sample = pts_rgb
+        pts_lab = L.rgb_to_lab_cv(pts_sample.reshape(-1, 1, 3)).reshape(-1, 3)
+        lab_std = float(np.sqrt(np.mean(np.var(pts_lab, axis=0))))
+        med_rgb = tuple(int(round(x)) for x in np.median(pts_sample, axis=0))
+        med_lab = L.rgb_tuple_to_lab(med_rgb)
+        med_C = float(math.hypot(med_lab[1], med_lab[2]))
+
+        if lab_std < 15.0 and not (med_lab[0] >= 91.0 and med_C <= 10.0) and not (med_lab[0] < 14.0 and med_C < 12.0):
+            clean_name = re.sub(r"[^A-Za-z0-9_]+", "_", l_name.translate(str.maketrans("çğıöşüÇĞİÖŞÜ", "cgiosuCGIOSU"))).strip("_")
+            if not clean_name:
+                clean_name = auto_emprime_channel_name(med_rgb, is_dual_light=(med_lab[0] >= 78.0), suffix="lap")
+            layer_flat_tones.append({
+                "tier": "layer_flat",
+                "name": clean_name[:28],
+                "rgb": med_rgb,
+                "is_lap": True,
+                "aile_id": -3 - idx,
+                "mask": (l_alpha >= 128),
+            })
+
+    if not fig_mask.any():
+        return None
+
+    return {
+        "rgb": comp_rgb,
+        "fig_mask": fig_mask,
+        "layer_count": len(layer_entries),
+        "design_layer_count": len(design_entries),
+        "layer_flat_tones": layer_flat_tones,
+    }
+
+
 def ink_projection_density(rgb_f32, ink_rgb, max_ink):
     """Beyaz zemin (255,255,255) ustunde ink_rgb murekkebinin dogrusal RGB izdusum yogunlugu (0..max_ink)."""
     v = 255.0 - np.array(ink_rgb, dtype=np.float32)
@@ -1901,6 +2042,8 @@ def main():
     ap.add_argument("--ust-beyaz", action="store_true", default=False, help="Koyu kumasta saf beyaz alanlar icin Ust Beyaz (Highlight White) kanali ekle")
     ap.add_argument("--spot-solidity", type=int, default=85, help="PSD ust spot kanallari icin ekran onizleme Solidity yuzdesi (0..100, varsayilan: 85)")
     ap.add_argument("--maske", default=None, help="Istege bagli harici figur maskesi PNG")
+    ap.add_argument("--katman-duyarli", dest="katman_duyarli", action="store_true", default=True, help="Cok katmanli PSD/TIF dosyalarinda katman maskelerini kullan")
+    ap.add_argument("--katman-yoksay", dest="katman_duyarli", action="store_false", help="Cok katmanli PSD/TIF katmanlarini yoksay")
     ap.add_argument("--tek-dosya", dest="tek_dosya", action="store_true", default=True, help="Diskte klasor kalabaligi olmadan tek dosya uret (varsayilan)")
     ap.add_argument("--tam-paket", dest="tek_dosya", action="store_false", help="Eski coklu klasor + 1-bit film + onizleme + JSON paketini uret")
     ap.add_argument("--format", choices=["psd", "tif"], default="psd", help="Tek dosya cikti bicimi (varsayilan: psd)")
@@ -1945,14 +2088,28 @@ def main():
         os.makedirs(kontrol_dir, exist_ok=True)
 
     _emit_progress(16, "Görsel yükleniyor ve baskı ölçüsüne hazırlanıyor...")
-    im = Image.open(args.girdi)
-    if args.genislik_cm > 0:
-        target_w = int(round(args.genislik_cm / 2.54 * args.ppi))
-        target_h = int(round(im.height * (target_w / float(im.width))))
-        im = im.resize((target_w, target_h), Image.LANCZOS)
+    with Image.open(args.girdi) as _im_raw:
+        if args.genislik_cm > 0:
+            target_w = int(round(args.genislik_cm / 2.54 * args.ppi))
+            target_h = int(round(_im_raw.height * (target_w / float(_im_raw.width))))
+            im = _im_raw.resize((target_w, target_h), Image.LANCZOS)
+        else:
+            target_w, target_h = _im_raw.size
+            im = _im_raw.copy()
 
     _emit_progress(22, "Figür ve zemin maskesi çıkarılıyor...")
-    rgb_orig_full, fig_full = build_auto_clean_figure_mask(im, args.maske, zemin_maske=args.zemin_maske)
+    layered_info = None
+    if getattr(args, "katman_duyarli", True) and not args.maske:
+        layered_info = extract_layered_psd_info(args.girdi, target_w=target_w, target_h=target_h)
+    if layered_info is not None:
+        rgb_orig_full = layered_info["rgb"]
+        fig_full = layered_info["fig_mask"]
+        print(
+            f"[katman-duyarli] {layered_info['layer_count']} katmanli dosya algilandi "
+            f"({layered_info['design_layer_count']} desen katmani, {len(layered_info['layer_flat_tones'])} duz spot katman)"
+        )
+    else:
+        rgb_orig_full, fig_full = build_auto_clean_figure_mask(im, args.maske, zemin_maske=args.zemin_maske)
     H, W = rgb_orig_full.shape[:2]
     rgb_full = apply_baski_aciklama(rgb_orig_full, args.baski_aciklama)
     print(
@@ -2033,6 +2190,35 @@ def main():
         if len(all_tones) < before_cnt:
             print(f"  [Yakin Renk Birlestirme %{merge_pct:.1f} (dE<={de_thresh:.1f})] {before_cnt} -> {len(all_tones)} spot ton")
 
+        # Cok katmanli PSD/TIF'ten gelen kesin duz spot katmanlarini oncelikli esle/ekle
+        layer_tone_masks = {}  # tone_index -> bool mask
+        if layered_info is not None and layered_info.get("layer_flat_tones"):
+            for lft in layered_info["layer_flat_tones"]:
+                l_lab = np.array(L.rgb_tuple_to_lab(lft["rgb"]), dtype=np.float32)
+                matched_idx = None
+                if all_tones:
+                    t_labs = np.array([L.rgb_tuple_to_lab(t["rgb"]) for t in all_tones], dtype=np.float32)
+                    dists = np.linalg.norm(t_labs - l_lab[None, :], axis=1)
+                    best_i = int(np.argmin(dists))
+                    if dists[best_i] <= max(14.0, de_thresh):
+                        matched_idx = best_i
+                if matched_idx is not None:
+                    all_tones[matched_idx]["name"] = lft["name"]
+                    all_tones[matched_idx]["rgb"] = lft["rgb"]
+                    all_tones[matched_idx]["is_lap"] = True
+                    target_idx = matched_idx
+                else:
+                    all_tones.append({
+                        "tier": "layer_flat",
+                        "name": lft["name"],
+                        "rgb": lft["rgb"],
+                        "is_lap": True,
+                        "aile_id": lft["aile_id"],
+                    })
+                    target_idx = len(all_tones) - 1
+                prev_m = layer_tone_masks.get(target_idx)
+                layer_tone_masks[target_idx] = lft["mask"] if prev_m is None else (prev_m | lft["mask"])
+
         print("  Dinamik Tespit Edilen Spot Murekkepler:")
         for sp in fam_specs:
             area_pct = sp["fmask"].mean() * 100.0
@@ -2049,6 +2235,16 @@ def main():
         # 1) Duz Boyali Alanlar (flat_mask): Tam cozunurlukte en yakin spot tona %100 kati (1.0) LAP
         _emit_progress(38, "Düz alan spot tonları atanıyor...")
         flat_d_list = assign_flat_tones_chunked(lab_full, flat_mask, all_tones)
+        if layer_tone_masks:
+            for ti_lock, l_mask in layer_tone_masks.items():
+                lock_m = l_mask & (~stroke_mask) & fig_full
+                if not lock_m.any():
+                    continue
+                for ti_other in range(len(flat_d_list)):
+                    if ti_other == ti_lock:
+                        flat_d_list[ti_other][lock_m] = 1.0
+                    else:
+                        flat_d_list[ti_other][lock_m] = 0.0
         del lab_full
 
         # 2) Degrade / Yumusak Golge Alanlari (grad_mask): Surekli Lab projeksiyon + %85 alt bindirme
@@ -2074,7 +2270,7 @@ def main():
                 48 + int(20 * ti / max(1, len(all_tones))),
                 f"Kanal tramlanıyor ({ti + 1}/{len(all_tones)}): {ch_name}...",
             )
-            is_base_tier = t_info["tier"] in ("light", "single", "flat_extra")
+            is_base_tier = t_info["tier"] in ("light", "single", "flat_extra", "layer_flat")
             flat_px = int((flat_d_list[ti] >= 0.96).sum())
 
             if grad_s.any() and grad_w_s[ti].any():
