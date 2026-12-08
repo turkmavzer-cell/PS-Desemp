@@ -22,6 +22,7 @@ import re
 import struct
 import sys
 import zlib
+from typing import Optional
 
 import cv2
 import numpy as np
@@ -573,6 +574,542 @@ def auto_emprime_channel_name(rgb, is_dual_light=False, is_dual_dark=False, suff
     if raw.startswith("Turkuaz_") and (hue_deg >= 215.0 or C_val < 22.0):
         return f"Mavi_{suffix}" if suffix else "Mavi"
     return raw
+
+
+def _build_am_round_threshold_chunk(
+    h: int,
+    w: int,
+    dot_period_px: float,
+    angle_deg: float = 15.0,
+    y_offset: int = 0,
+    shape: str = "round",
+) -> np.ndarray:
+    """Netlestir Tram Olustur ile birebir uyumlu 15/45/72 derece AM tram esik matrisi [0, 1)."""
+    period = max(3.5, float(dot_period_px))
+    rad = np.deg2rad(float(angle_deg))
+    cos_a = np.float32(np.cos(rad) / period)
+    sin_a = np.float32(np.sin(rad) / period)
+
+    ys = np.arange(y_offset, y_offset + h, dtype=np.float32)[:, None]
+    xs = np.arange(w, dtype=np.float32)[None, :]
+    u = xs * cos_a + ys * sin_a
+    v = -xs * sin_a + ys * cos_a
+
+    fu = np.mod(u, 1.0) - 0.5
+    fv = np.mod(v, 1.0) - 0.5
+    if shape == "elliptical":
+        spot = 0.5 + 0.25 * (np.cos(2.0 * np.pi * fu) + 0.85 * np.cos(2.0 * np.pi * fv))
+    else:
+        spot = 0.5 + 0.25 * (np.cos(2.0 * np.pi * fu) + np.cos(2.0 * np.pi * fv))
+    return np.clip(spot, 0.001, 0.999).astype(np.float32)
+
+
+def _detect_prequantized_spot_palette(
+    rgb: np.ndarray,
+    fig_full: np.ndarray,
+    max_colors: int = 20,
+) -> Optional[np.ndarray]:
+    """
+    Girdi gorseli zaten Netlestir -> Emprimeye Hazirla (Duz LAP veya Tram Olustur) gibi
+    piksel-piksel temiz bir palete sahipse yeniden tramlama (moire) yapmadan tam RGB paletini dondurur.
+    """
+    h, w = rgb.shape[:2]
+    step = max(1, int(round(max(h, w) / 900.0)))
+    sub_fig = fig_full[::step, ::step]
+    if not sub_fig.any():
+        return None
+    pts = rgb[::step, ::step][sub_fig]
+    if len(pts) == 0:
+        return None
+    packed = (
+        pts[:, 0].astype(np.int32) * 65536
+        + pts[:, 1].astype(np.int32) * 256
+        + pts[:, 2].astype(np.int32)
+    )
+    uniq, counts = np.unique(packed, return_counts=True)
+    if len(uniq) > max_colors:
+        order = np.argsort(-counts)
+        top_cov = float(counts[order[:16]].sum()) / float(len(pts))
+        if top_cov < 0.995:
+            return None
+        uniq = uniq[order[:16]]
+    else:
+        order = np.argsort(-counts)
+        uniq = uniq[order]
+
+    pal = np.stack([(uniq // 65536), (uniq % 65536) // 256, (uniq % 256)], axis=1).astype(np.uint8)
+    return pal
+
+
+def build_netlestir_aligned_spot_channels(
+    rgb_orig_full: np.ndarray,
+    fig_full: np.ndarray,
+    args,
+    eff_solidity: int,
+) -> list:
+    """
+    Emprime Ayir icin Netlestir -> Emprimeye Hazirla (Tram Olustur) ile birebir ayni
+    renk ayirma, notr/zit-ton korumasi, sifir-dikis Lab projeksiyonu ve 2-renkli AM tram motoru.
+    """
+    h, w = rgb_orig_full.shape[:2]
+    valid = fig_full
+    emprime_stil = str(getattr(args, "emprime_stil", "halftone_transition") or "halftone_transition")
+    explicit_renk = int(args.renk) if getattr(args, "renk", None) is not None else None
+
+    # Durum A: Zaten piksel-piksel kuantalanmis / tramli girdi -> 1:1 birebir kanal ayirma (moire yok)
+    pre_pal = _detect_prequantized_spot_palette(rgb_orig_full, fig_full, max_colors=20)
+    if pre_pal is not None and len(pre_pal) >= 1 and (explicit_renk is None or len(pre_pal) <= explicit_renk):
+        print(f"  [Netlestir-Hizali] On-kuantalanmis/tramli girdi algilandi ({len(pre_pal)} saf spot renk) -> 1:1 moire'siz ayrim.")
+        pal_f = pre_pal.astype(np.float32)
+        spot_idx_map = np.full((h, w), -1, dtype=np.int32)
+        chunk_rows = max(32, 300_000 // max(1, w))
+        for y0 in range(0, h, chunk_rows):
+            y1 = min(h, y0 + chunk_rows)
+            v_sub = valid[y0:y1]
+            if not v_sub.any():
+                continue
+            pts = rgb_orig_full[y0:y1][v_sub].astype(np.float32)
+            diff = pts[:, None, :] - pal_f[None, :, :]
+            nearest = np.argmin(np.sum(diff * diff, axis=2), axis=1).astype(np.int32)
+            sub_idx = np.full(v_sub.shape, -1, dtype=np.int32)
+            sub_idx[v_sub] = nearest
+            spot_idx_map[y0:y1] = sub_idx
+        centers_rgb = pre_pal
+    else:
+        # Durum B: Surekli tonlu gorsel -> Netlestir Tram Olustur ile birebir ayni 5 asamali ayrim
+        _emit_progress(32, "Ana spot palet çıkarılıyor (Netleştir Tram mantığı)...")
+        rgb_clean_b = cv2.bilateralFilter(rgb_orig_full, d=5, sigmaColor=24.0, sigmaSpace=3.5)
+        lab_f = cv2.cvtColor(rgb_clean_b, cv2.COLOR_RGB2LAB).astype(np.float32)
+        grad_sq = np.zeros((h, w), dtype=np.float32)
+        for ch_i in range(3):
+            c_ch = lab_f[..., ch_i]
+            gx_c = cv2.Sobel(c_ch, cv2.CV_32F, 1, 0, ksize=3) / 8.0
+            gy_c = cv2.Sobel(c_ch, cv2.CV_32F, 0, 1, ksize=3) / 8.0
+            grad_sq += gx_c * gx_c + gy_c * gy_c
+        grad = np.sqrt(grad_sq)
+
+        flat_sample_mask = valid & (grad <= 2.0)
+        if int(flat_sample_mask.sum()) < 64:
+            flat_sample_mask = valid & (grad <= 4.5)
+        if not flat_sample_mask.any():
+            flat_sample_mask = valid
+
+        pts = lab_f[flat_sample_mask]
+        if len(pts) > 65000:
+            step = max(1, len(pts) // 65000)
+            pts = pts[::step]
+
+        target_c = int(args.renk) if args.renk is not None else 12
+        q_step = 4
+        q_pts = (np.round(pts / float(q_step)) * q_step).astype(np.int32)
+        packed = q_pts[:, 0] * 65536 + q_pts[:, 1] * 256 + q_pts[:, 2]
+        uniq_vals, counts = np.unique(packed, return_counts=True)
+        order = np.argsort(-counts)
+        uniq_vals = uniq_vals[order]
+        counts = counts[order]
+
+        total_pts = max(1, len(pts))
+        min_cnt = max(4, int(round(total_pts * 0.0008)))
+        merge_pct = float(np.clip(getattr(args, "renk_birlestirme", 5.0), 0.0, 30.0))
+        merge_thresh_sq = max(11.0, 12.0 + merge_pct * 0.4) ** 2
+
+        merged_centers = []
+        merged_counts = []
+        max_pool = max(2, min(24, target_c + 4))
+        for uv, cnt in zip(uniq_vals, counts):
+            if int(cnt) < min_cnt and len(merged_centers) >= 2:
+                break
+            if len(merged_centers) >= max_pool:
+                break
+            l_v = float(uv // 65536)
+            rem = int(uv % 65536)
+            a_v = float(rem // 256)
+            b_v = float(rem % 256)
+            c = np.array([l_v, a_v, b_v], dtype=np.float32)
+            c_chroma = float(np.hypot(c[1] - 128.0, c[2] - 128.0))
+            c_is_neutral = c_chroma < 12.0
+            c_is_vivid = c_chroma > 28.0
+
+            merged = False
+            for m_i, mc in enumerate(merged_centers):
+                mc_chroma = float(np.hypot(mc[1] - 128.0, mc[2] - 128.0))
+                if (c_is_neutral and mc_chroma > 28.0) or (mc_chroma < 12.0 and c_is_vivid):
+                    continue
+                diff = mc - c
+                if float(np.dot(diff, diff)) < merge_thresh_sq:
+                    tot = merged_counts[m_i] + int(cnt)
+                    merged_centers[m_i] = (mc * merged_counts[m_i] + c * float(cnt)) / float(tot)
+                    merged_counts[m_i] = tot
+                    merged = True
+                    break
+            if not merged:
+                merged_centers.append(c)
+                merged_counts.append(int(cnt))
+
+        if not merged_centers:
+            merged_centers.append(np.median(pts, axis=0).astype(np.float32))
+            merged_counts.append(len(pts))
+
+        centers = np.array(merged_centers, dtype=np.float32)
+
+        def _lab_to_rgb_f(c_lab: np.ndarray) -> np.ndarray:
+            u8 = np.clip(np.round(c_lab), 0, 255).astype(np.uint8).reshape(1, 1, 3)
+            return cv2.cvtColor(u8, cv2.COLOR_LAB2RGB).reshape(3).astype(np.float32)
+
+        def _is_valid_end(c: np.ndarray) -> bool:
+            c_chr = float(np.hypot(c[1] - 128.0, c[2] - 128.0))
+            return (c_chr >= 16.0) or (c_chr < 10.0 and (float(c[0]) <= 30.0 or float(c[0]) >= 230.0))
+
+        def _is_collinear_intermediate(cand: np.ndarray, pool: np.ndarray) -> bool:
+            c_chr = float(np.hypot(cand[1] - 128.0, cand[2] - 128.0))
+            if c_chr < 16.0:
+                return False
+            cand_rgb = _lab_to_rgb_f(cand)
+            m_n = len(pool)
+            for i in range(m_n):
+                ca = pool[i]
+                if not _is_valid_end(ca):
+                    continue
+                ca_rgb = _lab_to_rgb_f(ca)
+                for j in range(i + 1, m_n):
+                    cb = pool[j]
+                    if not _is_valid_end(cb):
+                        continue
+                    ab = cb - ca
+                    ab2 = float(np.dot(ab, ab))
+                    if ab2 >= (24.0 ** 2):
+                        t_p = float(np.dot(cand - ca, ab)) / ab2
+                        if 0.08 < t_p < 0.92 and float(np.linalg.norm(cand - (ca + t_p * ab))) <= 18.0:
+                            return True
+                    cb_rgb = _lab_to_rgb_f(cb)
+                    ab_r = cb_rgb - ca_rgb
+                    ab_r2 = float(np.dot(ab_r, ab_r))
+                    if ab_r2 >= (40.0 ** 2):
+                        t_r = float(np.dot(cand_rgb - ca_rgb, ab_r)) / ab_r2
+                        if 0.08 < t_r < 0.92 and float(np.linalg.norm(cand_rgb - (ca_rgb + t_r * ab_r))) <= 24.0:
+                            return True
+            return False
+
+        if len(centers) >= 3:
+            keep_mask = np.ones(len(centers), dtype=bool)
+            for idx_c in range(len(centers) - 1, -1, -1):
+                if keep_mask.sum() <= 2:
+                    break
+                other_pool = np.array(
+                    [centers[k] for k in range(len(centers)) if keep_mask[k] and k != idx_c],
+                    dtype=np.float32,
+                )
+                if len(other_pool) >= 2 and _is_collinear_intermediate(centers[idx_c], other_pool):
+                    keep_mask[idx_c] = False
+            centers = centers[keep_mask]
+
+        chunk_rows = max(16, 250_000 // max(1, w))
+        min_dist_sq = np.full((h, w), np.inf, dtype=np.float32)
+        for y0 in range(0, h, chunk_rows):
+            y1 = min(h, y0 + chunk_rows)
+            block = lab_f[y0:y1].reshape(-1, 3)
+            diff = block[:, None, :] - centers[None, :, :]
+            min_dist_sq[y0:y1] = np.min(np.sum(diff * diff, axis=2), axis=1).reshape(y1 - y0, w)
+
+        uncovered = valid & (grad <= 2.5) & (min_dist_sq > (20.0 ** 2))
+        if uncovered.any():
+            num_lbl, comp_map, stats, _ = cv2.connectedComponentsWithStats(uncovered.astype(np.uint8), connectivity=8)
+            if num_lbl > 1:
+                areas = stats[:, cv2.CC_STAT_AREA]
+                valid_cids = sorted(
+                    [cid for cid in range(1, num_lbl) if int(areas[cid]) >= 16],
+                    key=lambda cid: int(areas[cid]),
+                    reverse=True,
+                )
+                for cid in valid_cids[:6]:
+                    if len(centers) >= 24:
+                        break
+                    cand = np.median(lab_f[comp_map == cid], axis=0).astype(np.float32)
+                    if float(np.sqrt(np.min(np.sum((centers - cand[None, :]) ** 2, axis=1)))) > 16.0:
+                        if not _is_collinear_intermediate(cand, centers):
+                            centers = np.vstack([centers, cand[None, :]])
+
+        valid_lab = lab_f[valid]
+        if len(valid_lab) > 0:
+            v_chr = np.hypot(valid_lab[:, 1] - 128.0, valid_lab[:, 2] - 128.0)
+            has_black = bool(((valid_lab[:, 0] <= 30.0) & (v_chr <= 12.0)).mean() >= 0.002)
+            has_white = bool(((valid_lab[:, 0] >= 235.0) & (v_chr <= 12.0)).mean() >= 0.002)
+            c_chr_cur = np.hypot(centers[:, 1] - 128.0, centers[:, 2] - 128.0)
+            if has_black and not bool(((centers[:, 0] <= 35.0) & (c_chr_cur <= 14.0)).any()):
+                centers = np.vstack([centers, np.array([[0.0, 128.0, 128.0]], dtype=np.float32)])
+            if has_white:
+                c_chr_cur = np.hypot(centers[:, 1] - 128.0, centers[:, 2] - 128.0)
+                twin_w = (centers[:, 0] >= 232.0) & (c_chr_cur <= 10.0)
+                if twin_w.any():
+                    centers = centers[~twin_w]
+                centers = np.vstack([centers, np.array([[255.0, 128.0, 128.0]], dtype=np.float32)])
+
+        if explicit_renk is not None:
+            max_target = max(2, explicit_renk)
+            while len(centers) > max_target:
+                n_cur = len(centers)
+                c_chr_cur = np.hypot(centers[:, 1] - 128.0, centers[:, 2] - 128.0)
+                best_pair = None
+                best_dist = 1e18
+                fallback_pair = (0, 1)
+                fallback_dist = 1e18
+                for i in range(n_cur):
+                    for j in range(i + 1, n_cur):
+                        diff_ij = centers[i] - centers[j]
+                        d2 = float(np.dot(diff_ij, diff_ij))
+                        if d2 < fallback_dist:
+                            fallback_dist = d2
+                            fallback_pair = (i, j)
+                        ni = c_chr_cur[i] < 12.0
+                        nj = c_chr_cur[j] < 12.0
+                        vi = c_chr_cur[i] > 28.0
+                        vj = c_chr_cur[j] > 28.0
+                        if (ni and vj) or (nj and vi):
+                            continue
+                        is_blk_i = centers[i][0] <= 20.0 and c_chr_cur[i] <= 12.0
+                        is_blk_j = centers[j][0] <= 20.0 and c_chr_cur[j] <= 12.0
+                        is_wht_i = centers[i][0] >= 235.0 and c_chr_cur[i] <= 12.0
+                        is_wht_j = centers[j][0] >= 235.0 and c_chr_cur[j] <= 12.0
+                        if (is_blk_i and is_wht_j) or (is_blk_j and is_wht_i):
+                            continue
+                        if d2 < best_dist:
+                            best_dist = d2
+                            best_pair = (i, j)
+                mi, mj = best_pair if best_pair is not None else fallback_pair
+                merged_pt = 0.5 * (centers[mi] + centers[mj])
+                keep_idx = [k for k in range(n_cur) if k not in (mi, mj)]
+                centers = np.vstack([centers[keep_idx], merged_pt[None, :]]) if keep_idx else merged_pt[None, :]
+
+        centers_lab_u8 = np.clip(np.round(centers), 0, 255).astype(np.uint8).reshape(-1, 1, 3)
+        centers_rgb = cv2.cvtColor(centers_lab_u8, cv2.COLOR_LAB2RGB).reshape(-1, 3)
+        centers_lab = cv2.cvtColor(centers_rgb.reshape(-1, 1, 3), cv2.COLOR_RGB2LAB).reshape(-1, 3).astype(np.float32)
+        n_centers = len(centers_lab)
+
+        _emit_progress(45, f"Nötr/zıt-ton korumalı eşleştirme ({n_centers} spot renk)...")
+        if n_centers <= 1:
+            spot_idx_map = np.where(valid, 0, -1).astype(np.int32)
+        elif emprime_stil == "direct_reduce":
+            _emit_progress(50, f"Direkt LAP renk indirgeme uygulanıyor ({n_centers} spot renk)...")
+            c_luma = centers_lab[:, 0]
+            c_chroma = np.hypot(centers_lab[:, 1] - 128.0, centers_lab[:, 2] - 128.0)
+            c_is_neutral = c_chroma < 8.0
+            px_chroma = np.hypot(lab_f[..., 1] - 128.0, lab_f[..., 2] - 128.0)
+            is_px_neutral = px_chroma < 11.0
+
+            dark_ids = np.where((c_luma <= 45.0) & (c_chroma <= 18.0))[0]
+            if len(dark_ids) > 0:
+                dark_idx = int(dark_ids[int(np.argmin(c_luma[dark_ids]))])
+                dark_center = centers_lab[dark_idx]
+                dist_dark = np.sqrt(np.sum((lab_f - dark_center[None, None, :]) ** 2, axis=2))
+                is_dark_px = valid & (((lab_f[..., 0] <= 42.0) & (px_chroma <= 18.0)) | (dist_dark <= 18.0))
+            else:
+                dark_idx = 0
+                is_dark_px = np.zeros((h, w), dtype=bool)
+
+            spot_idx_map = np.full((h, w), -1, dtype=np.int32)
+            has_any_neutral_c = bool(c_is_neutral.any())
+            for y0 in range(0, h, chunk_rows):
+                y1 = min(h, y0 + chunk_rows)
+                v_sub = valid[y0:y1]
+                if not v_sub.any():
+                    continue
+                block = lab_f[y0:y1][v_sub].reshape(-1, 3)
+                neut_b = is_px_neutral[y0:y1][v_sub].reshape(-1)
+                diff_c = block[:, None, :] - centers_lab[None, :, :]
+                dist2 = np.sum(diff_c * diff_c, axis=2)
+                if has_any_neutral_c and neut_b.any() and not c_is_neutral.all():
+                    dist2[np.ix_(neut_b, ~c_is_neutral)] = 1e12
+                nearest = np.argmin(dist2, axis=1).astype(np.int32)
+                sub_idx = np.full(v_sub.shape, -1, dtype=np.int32)
+                sub_idx[v_sub] = nearest
+                if len(dark_ids) > 0 and is_dark_px[y0:y1].any():
+                    sub_idx[is_dark_px[y0:y1]] = dark_idx
+                spot_idx_map[y0:y1] = sub_idx
+
+            if n_centers > 1:
+                non_neg = np.where(spot_idx_map >= 0, spot_idx_map, 0)
+                idx_med = cv2.medianBlur(
+                    non_neg.astype(np.uint8) if n_centers < 255 else non_neg.astype(np.float32), 3
+                ).astype(np.int32)
+                changed = (idx_med != spot_idx_map) & (~is_dark_px) & valid
+                if changed.any():
+                    cy, cx = np.where(changed)
+                    new_c = idx_med[cy, cx]
+                    allow = (~is_px_neutral[cy, cx]) | c_is_neutral[new_c]
+                    if allow.any():
+                        spot_idx_map[cy[allow], cx[allow]] = new_c[allow]
+        else:
+            c_luma = centers_lab[:, 0]
+            c_chroma = np.hypot(centers_lab[:, 1] - 128.0, centers_lab[:, 2] - 128.0)
+            c_hue = np.degrees(np.arctan2(centers_lab[:, 2] - 128.0, centers_lab[:, 1] - 128.0)) % 360.0
+            c_is_neutral = c_chroma < 8.0
+
+            def _hue_diff(h1: float, h2: float) -> float:
+                d = abs(h1 - h2) % 360.0
+                return min(d, 360.0 - d)
+
+            all_pairs = []
+            neutral_pair_indices = []
+            for i in range(n_centers):
+                for j in range(i + 1, n_centers):
+                    both_neutral = bool(c_is_neutral[i] and c_is_neutral[j])
+                    one_neutral = bool(c_is_neutral[i] != c_is_neutral[j])
+                    if both_neutral or one_neutral or _hue_diff(float(c_hue[i]), float(c_hue[j])) < 125.0:
+                        p_idx = len(all_pairs)
+                        all_pairs.append((i, j))
+                        if both_neutral:
+                            neutral_pair_indices.append(p_idx)
+
+            if not all_pairs:
+                all_pairs = [(i, i) for i in range(n_centers)]
+            if not neutral_pair_indices:
+                neutral_ids = np.where(c_is_neutral)[0]
+                if len(neutral_ids) >= 2:
+                    for a_i in range(len(neutral_ids)):
+                        for b_i in range(a_i + 1, len(neutral_ids)):
+                            neutral_pair_indices.append(len(all_pairs))
+                            all_pairs.append((int(neutral_ids[a_i]), int(neutral_ids[b_i])))
+                elif len(neutral_ids) == 1:
+                    neutral_pair_indices.append(len(all_pairs))
+                    all_pairs.append((int(neutral_ids[0]), int(neutral_ids[0])))
+                else:
+                    neutral_pair_indices = list(range(len(all_pairs)))
+
+            P_cnt = len(all_pairs)
+            pair_a = np.array([p[0] for p in all_pairs], dtype=np.int32)
+            pair_b = np.array([p[1] for p in all_pairs], dtype=np.int32)
+            ca_arr = centers_lab[pair_a]
+            ab_arr = centers_lab[pair_b] - ca_arr
+            ab_norm2 = np.sum(ab_arr * ab_arr, axis=1) + 1e-6
+
+            px_chroma = np.hypot(lab_f[..., 1] - 128.0, lab_f[..., 2] - 128.0)
+            is_px_neutral = px_chroma < 11.0
+            neutral_mask_p = np.zeros(P_cnt, dtype=bool)
+            neutral_mask_p[neutral_pair_indices] = True
+
+            pair_id_map = np.empty((h, w), dtype=np.int32)
+            for y0 in range(0, h, chunk_rows):
+                y1 = min(h, y0 + chunk_rows)
+                block = lab_f[y0:y1].reshape(-1, 3)
+                neut_b = is_px_neutral[y0:y1].reshape(-1)
+                diff_ca = block[:, None, :] - ca_arr[None, :, :]
+                t_all = np.clip(np.sum(diff_ca * ab_arr[None, :, :], axis=2) / ab_norm2[None, :], 0.0, 1.0)
+                proj_all = ca_arr[None, :, :] + t_all[..., None] * ab_arr[None, :, :]
+                dist2_all = np.sum((block[:, None, :] - proj_all) ** 2, axis=2)
+                if neut_b.any() and not neutral_mask_p.all():
+                    dist2_all[np.ix_(neut_b, ~neutral_mask_p)] = 1e12
+                pair_id_map[y0:y1] = np.argmin(dist2_all, axis=1).reshape(y1 - y0, w)
+
+            dark_ids = np.where((c_luma <= 45.0) & (c_chroma <= 18.0))[0]
+            if len(dark_ids) > 0:
+                dark_idx = int(dark_ids[int(np.argmin(c_luma[dark_ids]))])
+                dark_center = centers_lab[dark_idx]
+                dist_dark = np.sqrt(np.sum((lab_f - dark_center[None, None, :]) ** 2, axis=2))
+                is_dark_px = valid & (((lab_f[..., 0] <= 42.0) & (px_chroma <= 18.0)) | (dist_dark <= 18.0))
+            else:
+                dark_idx = 0
+                is_dark_px = np.zeros((h, w), dtype=bool)
+
+            if P_cnt > 1:
+                pid_med = cv2.medianBlur(
+                    pair_id_map.astype(np.uint8) if P_cnt < 255 else pair_id_map.astype(np.float32), 5
+                ).astype(np.int32)
+                changed = (pid_med != pair_id_map) & (~is_dark_px) & valid
+                if changed.any():
+                    cy, cx = np.where(changed)
+                    new_p = pid_med[cy, cx]
+                    allow = (~is_px_neutral[cy, cx]) | neutral_mask_p[new_p]
+                    if allow.any():
+                        pair_id_map[cy[allow], cx[allow]] = new_p[allow]
+
+            _emit_progress(60, "Tamamlayıcı 1-bit AM tram noktaları oluşturuluyor...")
+            lab_smooth = cv2.GaussianBlur(lab_f, (3, 3), 0.70)
+            eff_dpi = max(72, int(args.ppi or 508))
+            dot_period_px = max(4.0, float(eff_dpi) / max(10.0, float(args.lpi)))
+
+            spot_idx_map = np.full((h, w), -1, dtype=np.int32)
+            out_chunk_h = max(64, 400_000 // max(1, w))
+            for y0 in range(0, h, out_chunk_h):
+                y1 = min(h, y0 + out_chunk_h)
+                ch_h = y1 - y0
+                lab_ch = lab_smooth[y0:y1]
+                pair_ch = pair_id_map[y0:y1]
+                t_ch = np.clip(
+                    np.sum((lab_ch - ca_arr[pair_ch]) * ab_arr[pair_ch], axis=2) / ab_norm2[pair_ch],
+                    0.0,
+                    1.0,
+                )
+                thresh_ch = _build_am_round_threshold_chunk(
+                    ch_h, w, dot_period_px=dot_period_px, angle_deg=float(args.aci),
+                    y_offset=y0, shape=str(args.nokta_sekli),
+                )
+                pick_b = (t_ch >= 0.97) | ((t_ch > 0.03) & (t_ch > thresh_ch))
+                idx_ch = np.where(pick_b, pair_b[pair_ch], pair_a[pair_ch])
+                if is_dark_px[y0:y1].any():
+                    idx_ch = np.where(is_dark_px[y0:y1], dark_idx, idx_ch)
+                v_ch = valid[y0:y1]
+                spot_idx_map[y0:y1] = np.where(v_ch, idx_ch, -1)
+
+    # Kanallari aciktan koyuya (Beyaz -> Acik/Canli -> Koyu -> Siyah) sirala ve isimlendir
+    ch_entries = []
+    used_names = {}
+
+    def _uniq_nm(nm: str) -> str:
+        cnt = used_names.get(nm, 0) + 1
+        used_names[nm] = cnt
+        return nm if cnt == 1 else f"{nm}_{cnt}"
+
+    for k_idx, rgb_u8 in enumerate(centers_rgb):
+        m_1bit = spot_idx_map == k_idx
+        if int(m_1bit.sum()) < max(1, int(args.min_px)):
+            continue
+        rgb_t = (int(rgb_u8[0]), int(rgb_u8[1]), int(rgb_u8[2]))
+        lab_t = L.rgb_tuple_to_lab(rgb_t)
+        C_t = float(math.hypot(lab_t[1], lab_t[2]))
+        if lab_t[0] >= 91.0 and C_t <= 10.0:
+            ad = _uniq_nm("Beyaz")
+            rol = "lap"
+            sort_key = (0, -lab_t[0])
+        elif lab_t[0] < 14.0 and C_t < 6.0:
+            ad = _uniq_nm("Siyah")
+            rol = "siyah"
+            sort_key = (2, -lab_t[0])
+        else:
+            if emprime_stil == "direct_reduce":
+                ad = _uniq_nm(auto_emprime_channel_name(rgb_t, suffix="lap"))
+                rol = "lap"
+                solidity_val = 100
+                is_lap_val = True
+            else:
+                ad = _uniq_nm(auto_emprime_channel_name(rgb_t, suffix="tram"))
+                rol = "tram"
+                solidity_val = eff_solidity
+                is_lap_val = False
+            sort_key = (1, -lab_t[0])
+        ch_entries.append((
+            sort_key,
+            {
+                "ad": ad,
+                "rgb": list(rgb_t),
+                "rol": rol,
+                "solidity": 100 if rol in ("lap", "siyah") else solidity_val,
+                "aile": k_idx,
+                "is_lap": True if rol in ("lap", "siyah") else is_lap_val,
+                "ink_1bit": m_1bit,
+                "cont_full": None,
+            },
+        ))
+
+    ch_entries.sort(key=lambda item: item[0])
+    result = [item[1] for item in ch_entries]
+
+    if getattr(args, "alt_beyaz_fon", False) and valid.any():
+        fon_mask = L.build_underbase_mask(valid, choke_px=args.choke, thin_choke_px=1, min_px=args.min_px)
+        result.insert(0, {
+            "ad": "fon", "rgb": [255, 255, 255], "rol": "fon", "solidity": 100,
+            "aile": -10, "is_lap": True, "ink_1bit": fon_mask, "cont_full": None,
+        })
+    return result
 
 
 def apply_baski_aciklama(rgb_u8, amount=0.05):
@@ -2128,6 +2665,12 @@ def main():
     ap.add_argument("--max-dot", type=float, default=None, help="Maksimum tram nokta tavani (verilmezse ipek profili veya 1.0)")
     ap.add_argument("--min-px", type=int, default=4, help="Minimum izole bilesen px (varsayilan 4)")
     ap.add_argument("--ayrim-modu", choices=["oto", "cmyk", "cmyk_spot", "ozel_renk"], default="oto", help="Ayrim modu (varsayilan: oto)")
+    ap.add_argument(
+        "--emprime-stil",
+        choices=["halftone_transition", "direct_reduce"],
+        default="halftone_transition",
+        help="Netlestir-hizali ayrim stili: halftone_transition (2 renkli temiz AM tram) veya direct_reduce (duz LAP renk indirgeme)",
+    )
     ap.add_argument("--ozel-renkler", default=None, help="Secili veya yardimci spot renkler (JSON dosya yolu veya '#HEX:Ad:rol,...')")
     ap.add_argument("--ipek", choices=["ozel", "45", "55", "77", "90", "120"], default="ozel", help="Ipek numarasi profili (varsayilan: ozel)")
     ap.add_argument("--nokta-sekli", choices=["round", "elliptical"], default="round", help="AM tram nokta sekli (varsayilan: round)")
@@ -2280,6 +2823,15 @@ def main():
             need_koyu, need_acik, rgb_orig_full=rgb_orig_full,
         )
         _emit_progress(70, "Spot kanallar tamamlandı.")
+    elif args.ayrim_modu == "oto" and args.kumas == "gercek" and not (
+        layered_info is not None
+        and layered_info.get("is_sharp_layered")
+        and len(layered_info.get("layer_flat_tones") or []) >= 1
+    ):
+        del lab_full
+        koyu_raw = build_netlestir_aligned_spot_channels(rgb_orig_full, fig_full, args, eff_solidity)
+        acik_raw = []
+        _emit_progress(70, "Netleştir-hizalı spot kanallar tamamlandı.")
     else:
         rgb_sm = cv2.bilateralFilter(rgb_s, 5, 10, 3)
         lab_s = L.rgb_to_lab_cv(rgb_sm)
