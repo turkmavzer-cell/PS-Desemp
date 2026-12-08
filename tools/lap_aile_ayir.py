@@ -94,8 +94,21 @@ def build_auto_clean_figure_mask(im_pil, mask_path=None, zemin_maske="oto"):
     """
     has_alpha = (
         (im_pil.mode in ("RGBA", "LA") or ("transparency" in im_pil.info))
-        and (np.array(im_pil.convert("RGBA"))[..., 3] < 250).mean() > 0.01
+        and (np.array(im_pil.convert("RGBA"))[..., 3] < 250).mean() > 0.001
     )
+
+    if zemin_maske == "gercek" and not mask_path:
+        if has_alpha:
+            rgba = np.array(im_pil.convert("RGBA"))
+            af = rgba[..., 3:4].astype(np.float32) / 255.0
+            rgb = np.clip(rgba[..., :3] * af + 255.0 * (1.0 - af), 0, 255).astype(np.uint8)
+            fig_full = rgba[..., 3] >= 24
+            print(f"[auto_mask] Zemin modu=gercek (seffaf/zeminsiz): Desen alani=%{fig_full.mean()*100:.2f}, seffaf dis alan korunuyor.")
+            return rgb, fig_full
+        rgb = np.array(im_pil.convert("RGB"))
+        fig_full = np.ones(rgb.shape[:2], dtype=bool)
+        print("[auto_mask] Zemin modu=gercek (opak/zeminli): Tum tuval ve zemin rengi birebir korunuyor (%100.00).")
+        return rgb, fig_full
 
     if zemin_maske == "tumu" and not mask_path:
         if has_alpha:
@@ -321,7 +334,44 @@ def _iter_psd_leaf_layers(node):
             yield child
 
 
-def extract_layered_psd_info(filepath: str, target_w: int = 0, target_h: int = 0):
+def _open_tiff_as_psd(filepath: str):
+    """Photoshop katmanli TIFF (Tag 37724 ImageSourceData) verisini PSDImage olarak acar."""
+    try:
+        with Image.open(filepath) as im_t:
+            tag_v2 = getattr(im_t, "tag_v2", None)
+            if not tag_v2 or 37724 not in tag_v2:
+                return None
+            raw_37724 = tag_v2.get(37724)
+            if not isinstance(raw_37724, (bytes, bytearray)):
+                return None
+            sig = b"Adobe Photoshop Document Data Block\x00"
+            if not raw_37724.startswith(sig):
+                return None
+            w, h = im_t.size
+        from psd_tools.constants import ColorMode, Tag
+        from psd_tools.psd import PSD
+        from psd_tools.psd.header import FileHeader
+        from psd_tools.psd.layer_and_mask import LayerAndMaskInformation, LayerInfo
+        from psd_tools.psd.tagged_blocks import TaggedBlocks
+
+        tb = TaggedBlocks.read(io.BytesIO(raw_37724[len(sig):]), padding=4)
+        layer_bytes = None
+        for tag_key in (Tag.LAYER, Tag.LAYER_16, Tag.LAYER_32):
+            if tag_key in tb:
+                layer_bytes = tb.get_data(tag_key)
+                if layer_bytes:
+                    break
+        if not layer_bytes:
+            return None
+        li = LayerInfo.read(io.BytesIO(layer_bytes))
+        hdr = FileHeader(channels=3, height=h, width=w, depth=8, color_mode=ColorMode.RGB)
+        psd_rec = PSD(header=hdr, layer_and_mask_information=LayerAndMaskInformation(layer_info=li))
+        return PSDImage(psd_rec)
+    except Exception:
+        return None
+
+
+def extract_layered_psd_info(filepath: str, target_w: int = 0, target_h: int = 0, zemin_koru: bool = False):
     """Cok katmanli PSD/PSB/TIF dosyasindan kesin figur maskesi ve duz spot katman tonlarini cikarir."""
     ext = os.path.splitext(filepath)[1].lower()
     if ext not in (".psd", ".psb", ".tif", ".tiff"):
@@ -329,16 +379,23 @@ def extract_layered_psd_info(filepath: str, target_w: int = 0, target_h: int = 0
 
     layer_entries = []
     comp_pil = None
+    psd_obj = None
 
     if ext in (".psd", ".psb"):
         try:
-            psd = PSDImage.open(filepath)
+            psd_obj = PSDImage.open(filepath)
         except Exception:
             return None
-        leaves = list(_iter_psd_leaf_layers(psd))
-        if len(leaves) < 2:
+    else:
+        psd_obj = _open_tiff_as_psd(filepath)
+
+    if psd_obj is not None:
+        leaves = list(_iter_psd_leaf_layers(psd_obj))
+        if not leaves:
             return None
-        src_w, src_h = int(psd.width), int(psd.height)
+        if len(leaves) < 2 and not zemin_koru:
+            return None
+        src_w, src_h = int(psd_obj.width), int(psd_obj.height)
         for idx, lyr in enumerate(leaves):
             try:
                 l_im = lyr.topil()
@@ -350,12 +407,13 @@ def extract_layered_psd_info(filepath: str, target_w: int = 0, target_h: int = 0
             canvas = Image.new("RGBA", (src_w, src_h), (0, 0, 0, 0))
             canvas.paste(l_rgba, (int(lyr.left), int(lyr.top)))
             layer_entries.append((str(lyr.name or f"Katman_{idx + 1}"), canvas))
-        if len(layer_entries) < 2:
+        if not layer_entries or (len(layer_entries) < 2 and not zemin_koru):
             return None
-        try:
-            comp_pil = psd.composite()
-        except Exception:
-            comp_pil = None
+        if ext in (".psd", ".psb"):
+            try:
+                comp_pil = psd_obj.composite()
+            except Exception:
+                comp_pil = None
     else:
         try:
             with Image.open(filepath) as im_t:
@@ -386,34 +444,57 @@ def extract_layered_psd_info(filepath: str, target_w: int = 0, target_h: int = 0
         if b_rgb_std < 12.0:
             is_bg_bottom = True
 
-    design_entries = layer_entries[1:] if is_bg_bottom else layer_entries
+    if zemin_koru:
+        # Gorsel ne ise o: Background katmani varsa dahil et (beyaz/siyah/renkli zemin korunsun)
+        design_entries = layer_entries
+    else:
+        design_entries = layer_entries[1:] if is_bg_bottom else layer_entries
     if not design_entries:
         return None
 
-    if comp_pil is not None:
+    # Katmanlar keskin mi (yari-saydam kenar < %0.5) kontrol et -> LANCZOS halesini onle
+    max_semi_pct = 0.0
+    for _nm, lim in design_entries:
+        la = np.array(lim)[..., 3]
+        semi_pct = float(((la > 0) & (la < 255)).mean())
+        if semi_pct > max_semi_pct:
+            max_semi_pct = semi_pct
+    is_sharp_layered = max_semi_pct < 0.005
+    rs_resample = Image.NEAREST if is_sharp_layered else Image.LANCZOS
+
+    if comp_pil is not None and (not is_sharp_layered) and (not zemin_koru) and (out_w, out_h) == comp_pil.size:
         c_rgba = comp_pil.convert("RGBA")
-        if (out_w, out_h) != c_rgba.size:
-            c_rgba = c_rgba.resize((out_w, out_h), Image.LANCZOS)
         c_arr = np.array(c_rgba)
         af = c_arr[..., 3:4].astype(np.float32) / 255.0
         comp_rgb = np.clip(c_arr[..., :3] * af + 255.0 * (1.0 - af), 0, 255).astype(np.uint8)
     else:
         comp_canvas = Image.new("RGBA", (out_w, out_h), (255, 255, 255, 255))
         for _nm, lim in design_entries:
-            lim_rs = lim.resize((out_w, out_h), Image.LANCZOS) if lim.size != (out_w, out_h) else lim
+            lim_rs = lim.resize((out_w, out_h), rs_resample) if lim.size != (out_w, out_h) else lim
             comp_canvas = Image.alpha_composite(comp_canvas, lim_rs)
         comp_rgb = np.array(comp_canvas.convert("RGB"))
 
     fig_mask = np.zeros((out_h, out_w), dtype=bool)
     layer_flat_tones = []
+    layer_black_mask = np.zeros((out_h, out_w), dtype=bool)
+    layer_white_mask = np.zeros((out_h, out_w), dtype=bool)
 
-    for idx, (l_name, l_im) in enumerate(design_entries):
-        l_rs = l_im.resize((out_w, out_h), Image.LANCZOS) if l_im.size != (out_w, out_h) else l_im
-        l_arr = np.array(l_rs)
+    # Ustten alta Z-order ortusme takibi: ust katmanin orttugu piksele alt katman sizmasin
+    resized_layers = []
+    for l_name, l_im in design_entries:
+        l_rs = l_im.resize((out_w, out_h), rs_resample) if l_im.size != (out_w, out_h) else l_im
+        resized_layers.append((l_name, np.array(l_rs)))
+
+    occluded_above = np.zeros((out_h, out_w), dtype=bool)
+    for rev_idx in range(len(resized_layers) - 1, -1, -1):
+        l_name, l_arr = resized_layers[rev_idx]
         l_alpha = l_arr[..., 3]
         fig_mask |= (l_alpha >= 24)
 
-        solid_m = l_alpha >= 160
+        vis_mask = (l_alpha >= 128) & (~occluded_above)
+        solid_m = (l_alpha >= 160) & (~occluded_above)
+        occluded_above |= (l_alpha >= 128)
+
         if int(solid_m.sum()) < 25:
             continue
         pts_rgb = l_arr[solid_m, :3]
@@ -428,18 +509,23 @@ def extract_layered_psd_info(filepath: str, target_w: int = 0, target_h: int = 0
         med_lab = L.rgb_tuple_to_lab(med_rgb)
         med_C = float(math.hypot(med_lab[1], med_lab[2]))
 
-        if lab_std < 15.0 and not (med_lab[0] >= 91.0 and med_C <= 10.0) and not (med_lab[0] < 14.0 and med_C < 12.0):
-            clean_name = re.sub(r"[^A-Za-z0-9_]+", "_", l_name.translate(str.maketrans("çğıöşüÇĞİÖŞÜ", "cgiosuCGIOSU"))).strip("_")
-            if not clean_name:
-                clean_name = auto_emprime_channel_name(med_rgb, is_dual_light=(med_lab[0] >= 78.0), suffix="lap")
-            layer_flat_tones.append({
-                "tier": "layer_flat",
-                "name": clean_name[:28],
-                "rgb": med_rgb,
-                "is_lap": True,
-                "aile_id": -3 - idx,
-                "mask": (l_alpha >= 128),
-            })
+        if lab_std < 15.0:
+            if med_lab[0] < 14.0 and med_C < 12.0:
+                layer_black_mask |= vis_mask
+            elif med_lab[0] >= 91.0 and med_C <= 10.0:
+                layer_white_mask |= vis_mask
+            else:
+                clean_name = re.sub(r"[^A-Za-z0-9_]+", "_", l_name.translate(str.maketrans("çğıöşüÇĞİÖŞÜ", "cgiosuCGIOSU"))).strip("_")
+                if not clean_name:
+                    clean_name = auto_emprime_channel_name(med_rgb, is_dual_light=(med_lab[0] >= 78.0), suffix="lap")
+                layer_flat_tones.append({
+                    "tier": "layer_flat",
+                    "name": clean_name[:28],
+                    "rgb": med_rgb,
+                    "is_lap": True,
+                    "aile_id": -3 - rev_idx,
+                    "mask": vis_mask,
+                })
 
     if not fig_mask.any():
         return None
@@ -450,6 +536,9 @@ def extract_layered_psd_info(filepath: str, target_w: int = 0, target_h: int = 0
         "layer_count": len(layer_entries),
         "design_layer_count": len(design_entries),
         "layer_flat_tones": layer_flat_tones,
+        "layer_black_mask": layer_black_mask,
+        "layer_white_mask": layer_white_mask,
+        "is_sharp_layered": is_sharp_layered,
     }
 
 
@@ -1475,14 +1564,16 @@ def build_cmyk_mode_channels(
     acik_raw = []
 
     eff_solidity = max(0, min(100, int(getattr(args, "spot_solidity", 85))))
+    add_fon = (getattr(args, "kumas", "ikisi") != "gercek") or getattr(args, "alt_beyaz_fon", False)
     ub_cmyk = None
     if need_koyu:
-        fon_mask = L.build_underbase_mask(fig_full, choke_px=args.choke, thin_choke_px=1, min_px=args.min_px)
-        koyu_raw.append({
-            "ad": "fon", "rgb": [255, 255, 255], "rol": "fon", "solidity": 100,
-            "aile": -10, "is_lap": True, "ink_1bit": fon_mask, "cont_full": None,
-        })
-        if args.ust_beyaz or has_ust_beyaz_item:
+        if add_fon:
+            fon_mask = L.build_underbase_mask(fig_full, choke_px=args.choke, thin_choke_px=1, min_px=args.min_px)
+            koyu_raw.append({
+                "ad": "fon", "rgb": [255, 255, 255], "rol": "fon", "solidity": 100,
+                "aile": -10, "is_lap": True, "ink_1bit": fon_mask, "cont_full": None,
+            })
+        if (args.ust_beyaz or has_ust_beyaz_item) and add_fon:
             ub_cmyk = build_highlight_white_channel(rgb_full, fig_full, scr_base, min_dot=eff_min_dot, max_dot=eff_max_dot, min_px=args.min_px, solidity=eff_solidity)
 
     for sp in spot_channels_data:
@@ -1716,14 +1807,16 @@ def build_custom_spot_mode_channels(
     acik_raw = []
 
     eff_solidity = max(0, min(100, int(getattr(args, "spot_solidity", 85))))
+    add_fon = (getattr(args, "kumas", "ikisi") != "gercek") or getattr(args, "alt_beyaz_fon", False)
     ub_custom = None
     if need_koyu:
-        fon_mask = L.build_underbase_mask(fig_full, choke_px=args.choke, thin_choke_px=1, min_px=args.min_px)
-        koyu_raw.append({
-            "ad": "fon", "rgb": [255, 255, 255], "rol": "fon", "solidity": 100,
-            "aile": -10, "is_lap": True, "ink_1bit": fon_mask, "cont_full": None,
-        })
-        if want_ust_beyaz:
+        if add_fon:
+            fon_mask = L.build_underbase_mask(fig_full, choke_px=args.choke, thin_choke_px=1, min_px=args.min_px)
+            koyu_raw.append({
+                "ad": "fon", "rgb": [255, 255, 255], "rol": "fon", "solidity": 100,
+                "aile": -10, "is_lap": True, "ink_1bit": fon_mask, "cont_full": None,
+            })
+        if want_ust_beyaz and add_fon:
             ub_custom = build_highlight_white_channel(rgb_full, fig_full, scr, min_dot=eff_min_dot, max_dot=eff_max_dot, min_px=args.min_px, solidity=eff_solidity)
 
     # Kullanici secili renklerde aciktan koyuya siralama
@@ -2013,15 +2106,16 @@ def main():
     )
     ap.add_argument("girdi", help="Kaynak gorsel yolu (PNG/JPG/JFIF/TIF)")
     ap.add_argument("cikti", help="Cikti klasoru yolu")
-    ap.add_argument("--kumas", choices=["koyu", "acik", "ikisi"], default="ikisi", help="Uretilecek kumas seti (varsayilan: ikisi)")
+    ap.add_argument("--kumas", choices=["koyu", "acik", "ikisi", "gercek"], default="ikisi", help="Uretilecek kumas seti (varsayilan: ikisi; gercek=gorsel ne ise o)")
     ap.add_argument("--profil", choices=["profesyonel", "ekonomik"], default="profesyonel", help="Ayrim profili (varsayilan: profesyonel)")
     ap.add_argument("--renk", type=int, default=None, help="Ust renk sayisi (fon haric; verilmezse profil otomatik secer)")
-    ap.add_argument("--genislik-cm", type=float, default=28.0, help="Hedef baski genisligi cm (varsayilan 28.0)")
+    ap.add_argument("--genislik-cm", type=float, default=28.0, help="Hedef baski genisligi cm (0=mevcut olcu, varsayilan 28.0)")
     ap.add_argument("--ppi", type=int, default=508, help="Cozunurluk PPI (varsayilan 508)")
     ap.add_argument("--lpi", type=float, default=45.0, help="AM tram frekansi LPI (varsayilan 45.0; CMYK fotograf 55.0)")
     ap.add_argument("--aci", type=float, default=15.0, help="AM tram acisi derece (varsayilan 15.0; 45/72 destekli, 0/90 yasak)")
     ap.add_argument("--choke", type=int, default=2, help="Koyu tisort beyaz fon choke px (varsayilan 2)")
-    ap.add_argument("--zemin-maske", choices=["oto", "maskeli", "tumu"], default="oto", help="Dis zemin maskeleme modu (varsayilan: oto)")
+    ap.add_argument("--zemin-maske", choices=["oto", "maskeli", "tumu", "gercek"], default="oto", help="Dis zemin maskeleme modu (varsayilan: oto; gercek=seffaf disi bos, zemin varsa koru)")
+    ap.add_argument("--alt-beyaz-fon", action="store_true", default=False, help="Gercek modda koyu kumas icin ekstra alt beyaz fon (choke'lu) ekle")
     ap.add_argument("--siyah-mod", choices=["cmyk", "lab"], default="cmyk", help="Siyah_tram kaynak yontemi (varsayilan: cmyk)")
     ap.add_argument("--baski-aciklama", type=float, default=0.05, help="Kalip incelmesine karsi parlaklik acma orani (varsayilan 0.05 = %%5, 0.0=kapali)")
     ap.add_argument("--degrade-bindirme", type=float, default=0.85, help="Komsu degrade gecislerinde alt renk bindirme tavani (varsayilan 0.85 = %%85, 0.0=kapali)")
@@ -2098,9 +2192,12 @@ def main():
             im = _im_raw.copy()
 
     _emit_progress(22, "Figür ve zemin maskesi çıkarılıyor...")
+    zemin_koru = (args.zemin_maske == "gercek") or (args.kumas == "gercek")
     layered_info = None
     if getattr(args, "katman_duyarli", True) and not args.maske:
-        layered_info = extract_layered_psd_info(args.girdi, target_w=target_w, target_h=target_h)
+        layered_info = extract_layered_psd_info(
+            args.girdi, target_w=target_w, target_h=target_h, zemin_koru=zemin_koru
+        )
     if layered_info is not None:
         rgb_orig_full = layered_info["rgb"]
         fig_full = layered_info["fig_mask"]
@@ -2125,6 +2222,32 @@ def main():
     _emit_progress(30, "Düz alan, kontur ve degrade haritası hesaplanıyor...")
     stroke_mask, flat_mask, grad_mask, lab_full = compute_flat_stroke_gradient_maps(rgb_full, fig_full)
     lab_full_L = lab_full[..., 0].copy()
+
+    # Katmanli PSD/TIF'ten gelen kesin siyah, beyaz ve duz renk katman maskelerini kilitle
+    layer_black_mask = None
+    layer_white_mask = None
+    locked_all_mask = np.zeros((H, W), dtype=bool)
+    if layered_info is not None:
+        l_blk = layered_info.get("layer_black_mask")
+        if l_blk is not None and l_blk.any():
+            layer_black_mask = l_blk & fig_full
+            stroke_mask |= layer_black_mask
+            flat_mask &= ~layer_black_mask
+            grad_mask &= ~layer_black_mask
+            locked_all_mask |= layer_black_mask
+        l_wht = layered_info.get("layer_white_mask")
+        if l_wht is not None and l_wht.any():
+            layer_white_mask = l_wht & fig_full & (~stroke_mask)
+            flat_mask |= layer_white_mask
+            grad_mask &= ~layer_white_mask
+            locked_all_mask |= layer_white_mask
+        for lft in layered_info.get("layer_flat_tones") or []:
+            lm = lft["mask"] & fig_full & (~stroke_mask)
+            if lm.any():
+                flat_mask |= lm
+                grad_mask &= ~lm
+                locked_all_mask |= lm
+
     if ws > 1:
         stroke_s = cv2.resize(stroke_mask.astype(np.uint8), (ws_w, ws_h), interpolation=cv2.INTER_NEAREST) > 0
         flat_s = cv2.resize(flat_mask.astype(np.uint8), (ws_w, ws_h), interpolation=cv2.INTER_NEAREST) > 0
@@ -2133,7 +2256,7 @@ def main():
         stroke_s, flat_s, grad_s = stroke_mask, flat_mask, grad_mask
     print(f"  [v3 Karma Harita] Stroke: {stroke_mask.mean()*100:.2f}% | Flat (LAP): {flat_mask.mean()*100:.2f}% | Degrade (Tram): {grad_mask.mean()*100:.2f}%")
 
-    need_koyu = args.kumas in ("koyu", "ikisi") or (not args.tek_dosya)
+    need_koyu = args.kumas in ("koyu", "ikisi", "gercek") or (not args.tek_dosya)
     need_acik = args.kumas in ("acik", "ikisi") or (not args.tek_dosya)
     dual_pairs_for_dod = []
 
@@ -2235,9 +2358,19 @@ def main():
         # 1) Duz Boyali Alanlar (flat_mask): Tam cozunurlukte en yakin spot tona %100 kati (1.0) LAP
         _emit_progress(38, "Düz alan spot tonları atanıyor...")
         flat_d_list = assign_flat_tones_chunked(lab_full, flat_mask, all_tones)
+        if layer_black_mask is not None or layer_white_mask is not None:
+            bw_lock = np.zeros((H, W), dtype=bool)
+            if layer_black_mask is not None:
+                bw_lock |= layer_black_mask
+            if layer_white_mask is not None:
+                bw_lock |= layer_white_mask
+            for ti_other in range(len(flat_d_list)):
+                flat_d_list[ti_other][bw_lock] = 0.0
         if layer_tone_masks:
             for ti_lock, l_mask in layer_tone_masks.items():
                 lock_m = l_mask & (~stroke_mask) & fig_full
+                if layer_white_mask is not None:
+                    lock_m &= ~layer_white_mask
                 if not lock_m.any():
                     continue
                 for ti_other in range(len(flat_d_list)):
@@ -2283,6 +2416,9 @@ def main():
                 grad_only = np.where(grad_mask, grad_full, 0.0).astype(np.float32)
             else:
                 grad_only = np.zeros((H, W), dtype=np.float32)
+
+            if locked_all_mask.any():
+                grad_only[locked_all_mask] = 0.0
 
             d_full_k = np.maximum(flat_d_list[ti], grad_only)
             d_full_a = np.maximum(flat_d_list[ti], np.clip(grad_only * 1.03, 0.0, 0.95))
@@ -2358,22 +2494,52 @@ def main():
         acik_raw = []
         if need_koyu:
             c_bk_k, m_bk_k = screen_channel(d_siyah_full_k)
-            fon_mask = L.build_underbase_mask(fig_full, choke_px=args.choke, thin_choke_px=1, min_px=args.min_px)
-            # Figur icindeki duz acik krem/beyaz yazilarin choke ile incelmesini onle
-            eroded_fig = cv2.erode(fig_full.astype(np.uint8), L.disk(max(1, args.choke))) > 0
-            fon_mask |= (eroded_fig & flat_mask & (lab_full_L >= 84.0))
-            ust_b_list = []
-            if args.ust_beyaz:
-                ub = build_highlight_white_channel(rgb_full, fig_full, screen_params, min_dot=eff_min_dot, max_dot=eff_max_dot, min_px=args.min_px, solidity=eff_solidity)
-                if ub is not None:
-                    ust_b_list.append(ub)
-            koyu_raw = (
-                [{"ad": "fon", "rgb": [255, 255, 255], "rol": "fon", "solidity": 100, "aile": -10, "is_lap": True, "ink_1bit": fon_mask, "cont_full": None}]
-                + light_or_single_k
-                + dark_dual_k
-                + [{"ad": "Siyah_tram", "rgb": [0, 0, 0], "rol": "tram", "solidity": eff_solidity, "aile": -1, "is_lap": False, "ink_1bit": m_bk_k, "cont_full": c_bk_k}]
-                + ust_b_list
-            )
+            if args.kumas == "gercek":
+                white_ch_list = []
+                if getattr(args, "alt_beyaz_fon", False):
+                    fon_mask = L.build_underbase_mask(fig_full, choke_px=args.choke, thin_choke_px=1, min_px=args.min_px)
+                    eroded_fig = cv2.erode(fig_full.astype(np.uint8), L.disk(max(1, args.choke))) > 0
+                    fon_mask |= (eroded_fig & flat_mask & (lab_full_L >= 84.0))
+                    white_ch_list.append(
+                        {"ad": "fon", "rgb": [255, 255, 255], "rol": "fon", "solidity": 100, "aile": -10, "is_lap": True, "ink_1bit": fon_mask, "cont_full": None}
+                    )
+                else:
+                    if layer_white_mask is not None and layer_white_mask.any():
+                        w_mask_real = layer_white_mask
+                    else:
+                        w_mask_real = fig_full & (~stroke_mask) & (~locked_all_mask) & (lab_full_L >= 91.0) & (C_full_s <= 10.0)
+                    if int(w_mask_real.sum()) >= args.min_px:
+                        white_ch_list.append(
+                            {"ad": "Beyaz", "rgb": [255, 255, 255], "rol": "lap", "solidity": eff_solidity, "aile": -10, "is_lap": True, "ink_1bit": w_mask_real, "cont_full": None}
+                        )
+                siyah_ch_list = []
+                if m_bk_k.any():
+                    siyah_ch_list.append(
+                        {"ad": "Siyah_tram", "rgb": [0, 0, 0], "rol": "tram", "solidity": eff_solidity, "aile": -1, "is_lap": False, "ink_1bit": m_bk_k, "cont_full": c_bk_k}
+                    )
+                ust_b_list = []
+                if args.ust_beyaz and getattr(args, "alt_beyaz_fon", False):
+                    ub = build_highlight_white_channel(rgb_full, fig_full, screen_params, min_dot=eff_min_dot, max_dot=eff_max_dot, min_px=args.min_px, solidity=eff_solidity)
+                    if ub is not None:
+                        ust_b_list.append(ub)
+                koyu_raw = white_ch_list + light_or_single_k + dark_dual_k + siyah_ch_list + ust_b_list
+            else:
+                fon_mask = L.build_underbase_mask(fig_full, choke_px=args.choke, thin_choke_px=1, min_px=args.min_px)
+                # Figur icindeki duz acik krem/beyaz yazilarin choke ile incelmesini onle
+                eroded_fig = cv2.erode(fig_full.astype(np.uint8), L.disk(max(1, args.choke))) > 0
+                fon_mask |= (eroded_fig & flat_mask & (lab_full_L >= 84.0))
+                ust_b_list = []
+                if args.ust_beyaz:
+                    ub = build_highlight_white_channel(rgb_full, fig_full, screen_params, min_dot=eff_min_dot, max_dot=eff_max_dot, min_px=args.min_px, solidity=eff_solidity)
+                    if ub is not None:
+                        ust_b_list.append(ub)
+                koyu_raw = (
+                    [{"ad": "fon", "rgb": [255, 255, 255], "rol": "fon", "solidity": 100, "aile": -10, "is_lap": True, "ink_1bit": fon_mask, "cont_full": None}]
+                    + light_or_single_k
+                    + dark_dual_k
+                    + [{"ad": "Siyah_tram", "rgb": [0, 0, 0], "rol": "tram", "solidity": eff_solidity, "aile": -1, "is_lap": False, "ink_1bit": m_bk_k, "cont_full": c_bk_k}]
+                    + ust_b_list
+                )
         if need_acik:
             c_bk_a, m_bk_a = screen_channel(d_siyah_full_a)
             acik_raw = (
@@ -2427,9 +2593,15 @@ def main():
     layer_koyu_rgb = None
     if koyu_list:
         _emit_progress(86, "Tişört önizleme katmanları oluşturuluyor...")
+        if args.kumas == "gercek":
+            prev_bg = (30, 30, 30) if getattr(args, "alt_beyaz_fon", False) else (255, 255, 255)
+            prev_lbl = "Emprime Onizleme"
+        else:
+            prev_bg = (30, 30, 30)
+            prev_lbl = "Koyu Tisort Seti"
         layer_koyu_rgb = render_full_overprint_layer(
-            koyu_list, (30, 30, 30),
-            set_label_txt="Koyu Tisort Seti", art_h=H, ppi=args.ppi,
+            koyu_list, prev_bg,
+            set_label_txt=prev_lbl, art_h=H, ppi=args.ppi,
             beden=args.beden, yuz=args.yuz, is_no=args.is_no, is_ad=args.is_ad, tarih=tarih,
         )
 
@@ -2442,28 +2614,36 @@ def main():
         master_layers = [("Orjinal_Gorsel", layer_orjinal_rgb)]
         master_spots = []
 
-        if args.kumas in ("acik", "ikisi") and layer_acik_rgb is not None:
-            master_layers.append(("Acik_Tisort_Seti", layer_acik_rgb))
-        if args.kumas in ("koyu", "ikisi") and layer_koyu_rgb is not None:
-            master_layers.append(("Koyu_Tisort_Seti", layer_koyu_rgb))
-
-        if args.kumas in ("koyu", "ikisi") and koyu_list:
-            master_spots.append({"name": "Kumas_Koyu", "rgb": [30, 30, 30], "solidity": 100, "psd_plane": kumas_full_plane})
+        if args.kumas == "gercek" and layer_koyu_rgb is not None:
+            master_layers.append(("Emprime_Onizleme", layer_koyu_rgb))
             for idx, ch in enumerate(koyu_list, start=1):
                 master_spots.append({
-                    "name": f"K_{idx}_{ch['ad']}", "rgb": ch["rgb"],
+                    "name": f"{idx}_{ch['ad']}", "rgb": ch["rgb"],
                     "solidity": ch["solidity"], "psd_plane": np.where(ch["ink_1bit"], 0, 255).astype(np.uint8),
                 })
+        else:
+            if args.kumas in ("acik", "ikisi") and layer_acik_rgb is not None:
+                master_layers.append(("Acik_Tisort_Seti", layer_acik_rgb))
+            if args.kumas in ("koyu", "ikisi") and layer_koyu_rgb is not None:
+                master_layers.append(("Koyu_Tisort_Seti", layer_koyu_rgb))
 
-        if args.kumas in ("acik", "ikisi") and acik_list:
-            master_spots.append({"name": "Kumas_Acik", "rgb": [255, 255, 255], "solidity": 100, "psd_plane": kumas_full_plane})
-            for idx, ch in enumerate(acik_list, start=1):
-                master_spots.append({
-                    "name": f"A_{idx}_{ch['ad']}", "rgb": ch["rgb"],
-                    "solidity": ch["solidity"], "psd_plane": np.where(ch["ink_1bit"], 0, 255).astype(np.uint8),
-                })
+            if args.kumas in ("koyu", "ikisi") and koyu_list:
+                master_spots.append({"name": "Kumas_Koyu", "rgb": [30, 30, 30], "solidity": 100, "psd_plane": kumas_full_plane})
+                for idx, ch in enumerate(koyu_list, start=1):
+                    master_spots.append({
+                        "name": f"K_{idx}_{ch['ad']}", "rgb": ch["rgb"],
+                        "solidity": ch["solidity"], "psd_plane": np.where(ch["ink_1bit"], 0, 255).astype(np.uint8),
+                    })
 
-        composite_rgb = layer_koyu_rgb if (args.kumas in ("koyu", "ikisi") and layer_koyu_rgb is not None) else layer_acik_rgb
+            if args.kumas in ("acik", "ikisi") and acik_list:
+                master_spots.append({"name": "Kumas_Acik", "rgb": [255, 255, 255], "solidity": 100, "psd_plane": kumas_full_plane})
+                for idx, ch in enumerate(acik_list, start=1):
+                    master_spots.append({
+                        "name": f"A_{idx}_{ch['ad']}", "rgb": ch["rgb"],
+                        "solidity": ch["solidity"], "psd_plane": np.where(ch["ink_1bit"], 0, 255).astype(np.uint8),
+                    })
+
+        composite_rgb = layer_koyu_rgb if (args.kumas in ("koyu", "ikisi", "gercek") and layer_koyu_rgb is not None) else layer_acik_rgb
         _emit_progress(90, f"Çıktı dosyası ({args.format.upper()}) yazılıyor...")
         if args.format == "tif":
             write_spot_tiff(out_single_path, composite_rgb, master_spots, ppi=args.ppi)
